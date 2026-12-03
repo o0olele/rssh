@@ -1,0 +1,12 @@
+[package]
+name = "rssh-terminal"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+alacritty_terminal.workspace = true
+bytes.workspace = true
+gpui-kit.workspace = true
+parking_lot.workspace = true
+tracing.workspace = true

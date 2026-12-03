@@ -1,0 +1,17 @@
+[package]
+name = "rssh-zmodem"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-channel.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+zmodem2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

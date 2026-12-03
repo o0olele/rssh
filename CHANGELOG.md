@@ -1,0 +1,39 @@
+# Changelog
+
+本文件记录 RSSH 的重要变更，遵循 [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)。
+
+## [Unreleased]
+
+### Added
+
+- 标题栏新增 `Agent` 抽屉切换按钮，可显示展开态、待审批数量和运行状态。
+- 新增本地 ACP Agent 协作。SSH 窗格可打开右侧抽屉，让本机 Agent 分析终端内容，并通过 Streamable HTTP MCP 或 ACP 原生接口复用当前连接的 SSH exec 和 SFTP。远端工具按窗格绑定并统一审批。默认使用严格远端模式，混合模式须在当前会话手动解锁。Settings 的 `Agents` 分页支持管理 Agent 配置和测试 ACP 握手。
+- 新增 ACP v1 模型选择。通过 Agent 抽屉或 Command Palette 的 `Switch Agent Model` 在空闲会话中切换模型，保留对话及会话授权。Settings 的 `Agents` 分页可为 Profile 保存默认模型，并从已发现的模型中快速填入。
+- 新增 `Clone Session`。通过标签右键菜单、Command Palette 或 `Ctrl+Shift+N` 在已认证的 SSH 连接上打开独立终端。已连接窗格的分屏默认复用连接，状态栏在共享时显示通道数。服务端拒绝新增通道时，克隆窗格提供 `Connect as New Session`。
+- 堡垒机主机密钥变更时显示旧、新算法和 SHA-256 指纹，允许仅本次接受或持久替换已核对的密钥。默认中止连接，持久替换在文件原子写入成功后才继续认证。
+- 初始化 Git 仓库与 SDD 协作文档体系，建立计划审批、验收和变更回写流程。
+- 归档 WindTerm 2.6.0 REA 调研基线，记录静态证据与待实测边界。
+- 记录 Rust 与 `gpui-kit` 技术栈调研、五 crate 架构和四阶段路线图。
+- 定稿架构师 UI/UX 规范，涵盖视觉 Token、窗口布局、键盘交互和 ZMODEM Transfer HUD。
+- 新建首期 Foundation & MVP 计划，状态为 `Awaiting Approval`。
+- 完成 M1.1 的五 crate Cargo Workspace，保留 `Cargo.lock`，固定 Rust 1.100.1，并在 Windows x64 MSVC 环境验证 `gpui-kit 0.12.0` 主窗口和 `gpui-pre 0.3.15` 类型体系。
+- 实现 Wave 3 的 RSSH 窗口外壳、双主题、会话管理、命令面板、多标签和递归分屏。快速连接历史会随应用重启保留，保存的凭据使用系统凭据库。
+- 将 SSH、PTY 和终端渲染接入应用，支持主机密钥校验、临时认证、终端搜索和 Windows 快捷键。
+- 接入双向 ZMODEM、原生文件选择器、固定下载目录、文件冲突决策、传输进度和完成通知。已在 Windows 客户端与 WSL OpenSSH 的 `lrzsz 0.12.21rc` 间验证双向批量传输。
+
+### Changed
+
+- 精修会话标签右键菜单。Settings 采用固定顶栏与双栏 Agent Profile 编辑器，Agent 抽屉使用浮层选择器、分层消息时间线和一体化输入区。
+- DSH、Codex 和 Claude ACP 会复用本机 Agent 的凭证及配置，并继承代理和自定义 CA 环境。Codex 和 Claude 优先使用已安装的 ACP 适配器。
+- 精修会话栏色标、`Ctrl+K` 胶囊、Launchpad 和浮层。清理未使用的依赖声明，并将仅用于 SSH 指纹测试的依赖移入 `dev-dependencies`。
+
+### Fixed
+
+- 会话标签右键菜单优先消费 `Esc`，保留终端搜索、文件传输和 Agent 轮次。切换或编辑 Agent Profile 会清理旧草稿的 ACP 握手诊断。
+- 修复 Windows 终端复制与粘贴。`Ctrl+Shift+C/V` 按终端焦点处理，空白选区保留现有剪贴板内容。支持 `Ctrl+Insert` 复制、`Shift+Insert` 粘贴，以及非远端鼠标报告模式下右键复制并清除选区或粘贴。
+- 修复传输期间会话搜索框的 `Ctrl+C` 被抢占的问题。表单保留常规编辑快捷键，终端聚焦时 `Ctrl+C` 继续中断远端命令或取消传输。
+- Windows Release 构建启用 `windows_subsystem = "windows"`，消除启动时额外弹出的控制台窗口。Debug 构建保留控制台日志。
+- 修复终端有焦点时按 `Tab` 或 `Shift+Tab` 跳到会话搜索框的问题。两键现在向 SSH PTY 发送对应控制序列并保持终端焦点，其他控件仍支持双向 Tab 导航。
+- 支持 OpenSSH `|1|` 哈希主机记录的端点匹配、主机密钥算法偏好和吊销校验，覆盖默认及显式端口。
+- 堡垒机连接优先协商目标 `known_hosts` 已记录且客户端已允许的主机密钥算法，避免服务端同时提供多种算法时误报指纹变更。CA 记录不参与普通主机密钥比较，命中吊销记录的密钥仍会被拒绝。
+- 密码或私钥部分认证成功后，在同一连接继续 `keyboard-interactive`。服务端仅提供交互认证时，密码模式会显示服务端提示，由用户输入密码和动态口令。弹窗支持同轮多个提示、多轮输入和取消。
