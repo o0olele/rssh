@@ -4,14 +4,16 @@ use std::time::Duration;
 use gpui_kit::assets::{IconName as AssetIconName, icon_assets};
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, InteractiveElementExt as _,
+    Selectable as _, Sizable as _,
 };
 use gpui_kit::{
     AppContext as _, AssetSource as _, Context, Div, Entity, EventEmitter, FontWeight,
-    InteractiveElement as _, IntoElement as _, ParentElement as _, SharedString,
+    InteractiveElement as _, IntoElement as _, ParentElement as _, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
 use rssh_acp::{AgentHandshakeReport, ModelOption, probe_agent_handshake};
@@ -22,6 +24,7 @@ use rssh_config::{
 use uuid::Uuid;
 
 use super::{AppView, Modal, RsshTokens, Submit, field, nonempty, read, stack};
+use crate::agent_drawer::{ModelPickerRow, model_picker_rows};
 use crate::session_manager::runtime;
 
 icon_assets!(pub(crate) SettingsAssets, [Lock]);
@@ -64,6 +67,9 @@ pub(super) enum AgentSettingsAction {
 
 pub(super) struct AgentSettings {
     editor: Option<AgentEditor>,
+    form_scroll: ScrollHandle,
+    model_scroll: ScrollHandle,
+    stderr_scroll: ScrollHandle,
     confirming_removal: bool,
     feedback: Option<(String, bool)>,
     probe: Option<HandshakeStatus>,
@@ -73,6 +79,9 @@ impl AgentSettings {
     fn new(profile: Option<AgentProfile>, window: &mut Window, cx: &mut Context<AppView>) -> Self {
         Self {
             editor: profile.map(|profile| AgentEditor::new(profile, window, cx)),
+            form_scroll: ScrollHandle::new(),
+            model_scroll: ScrollHandle::new(),
+            stderr_scroll: ScrollHandle::new(),
             confirming_removal: false,
             feedback: None,
             probe: None,
@@ -85,6 +94,10 @@ impl AgentSettings {
         window: &mut Window,
         cx: &mut Context<AppView>,
     ) {
+        if self.editor.as_ref().map(|editor| editor.profile.id) != profile.as_ref().map(|p| p.id) {
+            self.form_scroll = ScrollHandle::new();
+            self.model_scroll = ScrollHandle::new();
+        }
         if self
             .probe
             .as_ref()
@@ -101,6 +114,7 @@ impl AgentSettings {
         if let Some(HandshakeStatus::Running { task, .. }) = self.probe.take() {
             task.abort();
         }
+        self.stderr_scroll.set_offset(Default::default());
     }
 
     fn finish_probe(
@@ -117,6 +131,7 @@ impl AgentSettings {
             return false;
         }
         self.probe = Some(HandshakeStatus::Finished { profile_id, result });
+        self.form_scroll.scroll_to_bottom();
         true
     }
 }
@@ -892,15 +907,13 @@ impl AgentSettings {
                 let is_default = default_id == Some(profile.id);
                 let badge = if is_default {
                     Some(
-                        div()
-                            .px(px(6.))
-                            .rounded_full()
+                        profile_badge()
                             .bg(t.accent_subtle)
                             .text_color(t.accent_primary)
                             .child("Default"),
                     )
                 } else if profile.builtin_preset {
-                    Some(div().text_color(t.text_muted).child("Preset"))
+                    Some(profile_badge().text_color(t.text_muted).child("Preset"))
                 } else {
                     None
                 };
@@ -931,7 +944,11 @@ impl AgentSettings {
             .children(new_profile.map(|editor| {
                 profile_item(
                     &editor.profile,
-                    Some(div().text_color(t.status_connecting).child("Unsaved")),
+                    Some(
+                        profile_badge()
+                            .text_color(t.status_connecting)
+                            .child("Unsaved"),
+                    ),
                     true,
                     t,
                 )
@@ -996,7 +1013,23 @@ impl AgentSettings {
             .border_t_1()
             .border_color(t.border_subtle)
             .text_size(px(12.))
-            .child(section_caption("GLOBAL DEFAULTS", 10.5, t))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(section_caption("GLOBAL DEFAULTS", 10.5, t))
+                    .child(
+                        div()
+                            .id("agent-global-defaults-instant")
+                            .text_size(px(10.))
+                            .text_color(t.text_muted)
+                            .tooltip(|window, cx| {
+                                Tooltip::new("Global defaults save immediately").build(window, cx)
+                            })
+                            .child("Instant"),
+                    ),
+            )
             .child(
                 div()
                     .flex()
@@ -1030,31 +1063,23 @@ impl AgentSettings {
                     .gap(px(6.))
                     .child("Default isolation")
                     .child(
-                        div()
-                            .flex()
-                            .flex_shrink_0()
-                            .gap(px(2.))
-                            .p(px(2.))
-                            .bg(t.bg_app)
-                            .rounded(px(8.))
-                            .border_1()
-                            .border_color(t.border_subtle)
-                            .children(ISOLATION_MODES.into_iter().enumerate().map(
+                        super::settings_segment_track(t).children(
+                            ISOLATION_MODES.into_iter().enumerate().map(
                                 |(index, (mode, label))| {
-                                    agent_choice(
-                                        agent_button(
-                                            ("agent-default-mode", index),
-                                            label,
-                                            SetIsolation(mode),
-                                            cx,
-                                        ),
+                                    super::settings_segment(
+                                        ("agent-default-mode", index),
+                                        label,
+                                        Submit::Agent(SetIsolation(mode)),
                                         settings.agent_default_isolation_mode == mode,
+                                        None,
                                         t,
                                         cx,
                                     )
+                                    .compact()
                                     .tooltip(isolation_help)
                                 },
-                            )),
+                            ),
+                        ),
                     ),
             )
             .child(
@@ -1095,6 +1120,7 @@ impl AgentSettings {
             .as_ref()
             .filter(|probe| probe.profile_id() == profile.id);
         let running = matches!(probe, Some(HandshakeStatus::Running { .. }));
+        let is_dark = cx.theme().is_dark();
 
         stack()
             .flex_1()
@@ -1126,27 +1152,18 @@ impl AgentSettings {
                                     .text_color(t.text_primary)
                                     .child(name),
                             )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .px(px(6.))
-                                    .rounded_full()
-                                    .bg(t.bg_app)
-                                    .text_size(px(10.))
-                                    .text_color(t.text_muted)
-                                    .child(if profile.builtin_preset {
-                                        "Preset"
-                                    } else {
-                                        "Custom"
-                                    }),
-                            )
+                            .child(profile_badge().bg(t.bg_app).text_color(t.text_muted).child(
+                                if profile.builtin_preset {
+                                    "Preset"
+                                } else {
+                                    "Custom"
+                                },
+                            ))
                             .children(dirty.then(|| {
-                                div()
+                                profile_badge()
                                     .flex()
-                                    .flex_shrink_0()
                                     .items_center()
                                     .gap(px(4.))
-                                    .text_size(px(11.))
                                     .text_color(t.text_secondary)
                                     .child(
                                         div()
@@ -1165,14 +1182,32 @@ impl AgentSettings {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .track_scroll(&self.form_scroll)
                     .px(px(20.))
                     .py(px(16.))
-                    .gap(px(16.))
+                    .gap(px(18.))
                     .text_size(px(12.))
-                    .child(editor.identity(models, t, cx))
-                    .child(editor.arguments_and_environment(t, cx))
-                    .child(editor.security(t, cx))
-                    .children(probe.map(|probe| render_handshake(probe, t, cx))),
+                    .child(form_group(
+                        "IDENTITY & RUNTIME",
+                        editor.identity(models, &self.model_scroll, t, cx),
+                        is_dark,
+                        t,
+                    ))
+                    .child(form_group(
+                        "ARGUMENTS & ENVIRONMENT",
+                        editor.arguments_and_environment(t, cx),
+                        is_dark,
+                        t,
+                    ))
+                    .child(form_group("SECURITY", editor.security(t, cx), is_dark, t))
+                    .children(probe.map(|probe| {
+                        form_group(
+                            "ACP HANDSHAKE",
+                            render_handshake(probe, &self.stderr_scroll, t, cx),
+                            is_dark,
+                            t,
+                        )
+                    })),
             )
             .child(self.footer(probe, running, dirty, t, cx))
     }
@@ -1186,18 +1221,23 @@ impl AgentSettings {
     ) -> Div {
         use AgentSettingsAction::*;
         let actions = div().flex().flex_shrink_0().items_center().gap(px(4.));
-        let (label, description) = if profile.builtin_preset {
+        let (label, confirm, description) = if profile.builtin_preset {
             (
                 "Reset preset",
+                "Confirm Reset",
                 "Restore the original preset and remove its unused credentials",
             )
         } else {
-            ("Delete", "Delete this profile and its unused credentials")
+            (
+                "Delete",
+                "Confirm Delete",
+                "Delete this profile and its unused credentials",
+            )
         };
         if self.confirming_removal {
             return actions
                 .child(
-                    agent_button("agent-settings-remove", "Confirm", RemoveOrReset, cx)
+                    agent_button("agent-settings-remove", confirm, RemoveOrReset, cx)
                         .danger()
                         .tooltip(description),
                 )
@@ -1310,6 +1350,8 @@ fn profile_item(profile: &AgentProfile, badge: Option<Div>, selected: bool, t: R
         Some(model) => format!("{adapter} · {model}"),
         None => adapter.to_owned(),
     };
+    let name = SharedString::from(profile.name.clone());
+    let subtitle = SharedString::from(subtitle);
     stack()
         .relative()
         .w_full()
@@ -1335,6 +1377,7 @@ fn profile_item(profile: &AgentProfile, badge: Option<Div>, selected: bool, t: R
                 .gap(px(6.))
                 .child(
                     div()
+                        .id("profile-name")
                         .min_w_0()
                         .truncate()
                         .text_size(px(12.5))
@@ -1344,141 +1387,331 @@ fn profile_item(profile: &AgentProfile, badge: Option<Div>, selected: bool, t: R
                         } else {
                             t.text_secondary
                         })
-                        .child(profile.name.clone()),
+                        .tooltip({
+                            let name = name.clone();
+                            move |window, cx| Tooltip::new(name.clone()).build(window, cx)
+                        })
+                        .child(name),
                 )
-                .children(badge.map(|badge| badge.flex_shrink_0().text_size(px(10.)))),
+                .children(badge),
         )
         .child(
             div()
+                .id("profile-adapter-model")
                 .truncate()
                 .text_size(px(11.))
                 .text_color(t.text_muted)
+                .tooltip({
+                    let subtitle = subtitle.clone();
+                    move |window, cx| Tooltip::new(subtitle.clone()).build(window, cx)
+                })
                 .child(subtitle),
         )
 }
 
 impl AgentEditor {
-    fn identity(&self, models: &[ModelOption], t: RsshTokens, cx: &Context<AppView>) -> Div {
-        use AgentSettingsAction::*;
+    fn identity(
+        &self,
+        models: &[ModelOption],
+        model_scroll: &ScrollHandle,
+        t: RsshTokens,
+        cx: &Context<AppView>,
+    ) -> Div {
         let mono = cx.theme().mono_font_family.clone();
         stack()
-            .child(form_title("Identity & Runtime", t))
             .child(agent_field("Profile name", Input::new(&self.name.state), t))
             .child(
                 stack()
-                    .gap(px(4.))
+                    .gap(px(5.))
                     .child(field_caption("Adapter", t))
-                    .child(
-                        div().flex().flex_wrap().gap(px(4.)).children(
-                            ADAPTERS
-                                .into_iter()
-                                .enumerate()
-                                .map(|(index, (kind, label))| {
-                                    agent_choice(
-                                        agent_button(
-                                            ("agent-adapter-kind", index),
-                                            label,
-                                            SetAdapter(kind),
-                                            cx,
-                                        )
-                                        .rounded_full(),
-                                        self.profile.adapter_kind == kind,
-                                        t,
-                                        cx,
-                                    )
-                                }),
-                        ),
-                    ),
+                    .child(self.adapter_grid(t, cx)),
             )
             .child(agent_field(
                 "Executable",
                 Input::new(&self.command.state).font_family(mono),
                 t,
             ))
-            .child(self.render_default_model(models, t, cx))
+            .child(self.render_default_model(models, model_scroll, t, cx))
+    }
+
+    fn adapter_grid(&self, t: RsshTokens, cx: &Context<AppView>) -> Div {
+        let (selected_bg, idle_bg) = if cx.theme().is_dark() {
+            (t.bg_active, t.bg_app)
+        } else {
+            (t.bg_elevated, t.bg_sidebar)
+        };
+        stack()
+            .gap(px(6.))
+            .children(
+                ADAPTERS
+                    .chunks_exact(2)
+                    .enumerate()
+                    .map(|(row_index, row)| {
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(6.))
+                            .children(row.iter().enumerate().map(
+                                |(column_index, &(kind, label))| {
+                                    let index = row_index * 2 + column_index;
+                                    let selected = self.profile.adapter_kind == kind;
+                                    let fg = if selected {
+                                        t.text_primary
+                                    } else {
+                                        t.text_secondary
+                                    };
+                                    let dot = div().size(px(7.)).flex_shrink_0().rounded_full();
+                                    agent_action(
+                                        ("agent-adapter-kind", index),
+                                        AgentSettingsAction::SetAdapter(kind),
+                                        cx,
+                                    )
+                                    .custom(
+                                        ButtonCustomVariant::new(cx)
+                                            .color(t.border_subtle)
+                                            .foreground(fg)
+                                            .hover_foreground(t.text_primary)
+                                            .hover(t.bg_hover)
+                                            .active(t.bg_active),
+                                    )
+                                    .selected(selected)
+                                    .toggled(selected)
+                                    .small()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h(px(32.))
+                                    .px(px(10.))
+                                    .rounded(px(7.))
+                                    .border_1()
+                                    .border_color(if selected {
+                                        t.border_strong
+                                    } else {
+                                        t.border_subtle
+                                    })
+                                    .bg(if selected { selected_bg } else { idle_bg })
+                                    .cursor_pointer()
+                                    .accessibility_label(label)
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(8.))
+                                            .child(if selected {
+                                                dot.bg(t.accent_primary)
+                                            } else {
+                                                dot.border_1().border_color(t.border_subtle_solid)
+                                            })
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(12.))
+                                                    .font_weight(if selected {
+                                                        FontWeight::SEMIBOLD
+                                                    } else {
+                                                        FontWeight::NORMAL
+                                                    })
+                                                    .child(label),
+                                            ),
+                                    )
+                                },
+                            ))
+                    }),
+            )
     }
 
     fn render_default_model(
         &self,
         models: &[ModelOption],
+        scroll: &ScrollHandle,
         t: RsshTokens,
         cx: &Context<AppView>,
     ) -> Div {
+        const NO_MODELS_HELP: &str = "Start a session with this profile to discover available models, or type a model ID above.";
         let model_input =
             Input::new(&self.default_model.state).font_family(cx.theme().mono_font_family.clone());
-        let field = agent_field("Default model", model_input, t).child(
-            div()
-                .text_size(px(11.))
-                .text_color(t.text_muted)
-                .child("Optional · leave blank to use agent default"),
-        );
-        if models.is_empty() {
-            return field;
-        }
         let current = read(&self.default_model.state, cx);
-        field.child(
-            div()
-                .id("agent-default-model-options")
-                .bg(t.bg_app)
-                .rounded(px(8.))
-                .border_1()
-                .border_color(t.border_subtle)
-                .p(px(6.))
-                .max_h(px(96.))
-                .overflow_y_scroll()
-                .child(div().flex().flex_wrap().gap(px(4.)).children(
-                    models.iter().enumerate().map(|(index, model)| {
-                        let label = model.group.as_ref().map_or_else(
-                            || model.label.clone(),
-                            |group| format!("{} · {group}", model.label),
-                        );
-                        let input = self.default_model.state.clone();
-                        let value = model.value.clone();
-                        let selected = current.trim() == value.as_str();
-                        let mut chip = agent_choice(
-                            Button::new(("agent-default-model-option", index))
-                                .label(label.clone())
-                                .tooltip(label)
-                                .small()
-                                .compact()
-                                .rounded_full()
-                                .max_w_full(),
-                            selected,
-                            t,
-                            cx,
-                        );
-                        if selected {
-                            chip = chip.bg(t.accent_subtle).border_color(t.accent_primary);
-                        }
-                        chip.on_click(move |_, window, cx| {
-                            input.update(cx, |input, cx| {
-                                input.replace_all(value.clone(), window, cx)
-                            });
-                        })
-                    }),
-                )),
-        )
+        let header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .child(if models.is_empty() {
+                div()
+                    .id("agent-default-model-empty")
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(11.))
+                    .text_color(t.text_muted)
+                    .tooltip(|window, cx| Tooltip::new(NO_MODELS_HELP).build(window, cx))
+                    .child(NO_MODELS_HELP)
+                    .into_any_element()
+            } else {
+                div()
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.text_muted)
+                    .child(format!("Discovered models ({})", models.len()))
+                    .into_any_element()
+            })
+            .children((!current.is_empty()).then(|| {
+                let input = self.default_model.state.clone();
+                Button::new("agent-default-model-clear")
+                    .label("Clear")
+                    .ghost()
+                    .small()
+                    .compact()
+                    .text_color(t.text_muted)
+                    .on_click(move |_, window, cx| {
+                        input.update(cx, |input, cx| input.replace_all("", window, cx));
+                    })
+            }));
+        #[cfg(all(test, target_os = "windows"))]
+        let header = header.on_children_prepainted(|bounds, _, _| {
+            window_tests::CLEAR_MODEL_BOUNDS.set(bounds.get(1).copied());
+        });
+        let field = agent_field("Default model", model_input, t);
+        if models.is_empty() {
+            return field.child(header);
+        }
+
+        let rows = stack().gap(px(0.)).flex_shrink_0().children(
+            model_picker_rows(models).into_iter().map(|row| match row {
+                ModelPickerRow::Group(_, group) => div()
+                    .px(px(6.))
+                    .pt(px(4.))
+                    .pb(px(2.))
+                    .truncate()
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.text_muted)
+                    .child(group.to_uppercase())
+                    .into_any_element(),
+                ModelPickerRow::Option(index, model) => self
+                    .model_option(index, model, current.trim(), t, cx)
+                    .into_any_element(),
+            }),
+        );
+        #[cfg(all(test, target_os = "windows"))]
+        let rows = rows.on_children_prepainted(|bounds, _, _| {
+            window_tests::LAST_MODEL_BOUNDS.set(bounds.last().copied());
+        });
+
+        field
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(t.text_muted)
+                    .child("Optional · leave blank to use agent default"),
+            )
+            .child(header)
+            .child(nested_scroll_area(
+                "agent-default-model-options",
+                div()
+                    .max_h(px(136.))
+                    .bg(t.bg_app)
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(t.border_subtle)
+                    .p(px(5.))
+                    .child(rows),
+                scroll,
+            ))
+    }
+
+    fn model_option(
+        &self,
+        index: usize,
+        model: &ModelOption,
+        current: &str,
+        t: RsshTokens,
+        cx: &Context<AppView>,
+    ) -> Button {
+        let input = self.default_model.state.clone();
+        let value = model.value.clone();
+        let selected = current == value.as_str();
+        let fg = if selected {
+            t.accent_primary
+        } else {
+            t.text_primary
+        };
+        let tooltip = model.group.as_ref().map_or_else(
+            || model.label.clone(),
+            |group| format!("{} · {group}", model.label),
+        );
+        let name = div()
+            .min_w_0()
+            .truncate()
+            .text_size(px(12.))
+            .font_family(cx.theme().mono_font_family.clone())
+            .child(model.label.clone());
+        let row = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .child(name)
+            .children(selected.then(|| {
+                Icon::new(IconName::Check)
+                    .with_size(px(12.))
+                    .flex_shrink_0()
+                    .text_color(t.accent_primary)
+            }));
+        Button::new(("agent-default-model-option", index))
+            .custom(
+                ButtonCustomVariant::new(cx)
+                    .foreground(fg)
+                    .hover(t.bg_hover)
+                    .active(t.bg_active),
+            )
+            .selected(selected)
+            .toggled(selected)
+            .small()
+            .w_full()
+            .h(px(26.))
+            .px(px(8.))
+            .rounded(px(6.))
+            .bg(if selected {
+                t.accent_subtle
+            } else {
+                cx.theme().transparent
+            })
+            .text_color(fg)
+            .cursor_pointer()
+            .accessibility_label(tooltip.clone())
+            .tooltip(tooltip)
+            .child(row)
+            .on_click(move |_, window, cx| {
+                input.update(cx, |input, cx| input.replace_all(value.clone(), window, cx));
+            })
     }
 
     fn arguments_and_environment(&self, t: RsshTokens, cx: &Context<AppView>) -> Div {
         use AgentSettingsAction::*;
         let mono = cx.theme().mono_font_family.clone();
         stack()
-            .gap(px(12.))
-            .child(form_title("Arguments & Environment", t))
             .child(
                 stack()
-                    .gap(px(4.))
+                    .gap(px(5.))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
                             .child(field_caption("Arguments", t))
-                            .child(
-                                agent_button("agent-argument-add", "+ Add", AddArgument, cx)
-                                    .ghost(),
-                            ),
+                            .child(agent_add_button(
+                                "agent-argument-add",
+                                "+ Add",
+                                AddArgument,
+                                t,
+                                cx,
+                            )),
                     )
                     .children(
                         self.args
@@ -1518,7 +1751,7 @@ impl AgentEditor {
             )
             .child(
                 stack()
-                    .gap(px(4.))
+                    .gap(px(5.))
                     .child(
                         div()
                             .flex()
@@ -1531,24 +1764,20 @@ impl AgentEditor {
                                     .flex()
                                     .flex_shrink_0()
                                     .gap(px(4.))
-                                    .child(
-                                        agent_button(
-                                            "agent-environment-add",
-                                            "+ Variable",
-                                            AddEnvironment(false),
-                                            cx,
-                                        )
-                                        .ghost(),
-                                    )
-                                    .child(
-                                        agent_button(
-                                            "agent-secret-add",
-                                            "+ Secret",
-                                            AddEnvironment(true),
-                                            cx,
-                                        )
-                                        .ghost(),
-                                    ),
+                                    .child(agent_add_button(
+                                        "agent-environment-add",
+                                        "+ Variable",
+                                        AddEnvironment(false),
+                                        t,
+                                        cx,
+                                    ))
+                                    .child(agent_add_button(
+                                        "agent-secret-add",
+                                        "+ Secret",
+                                        AddEnvironment(true),
+                                        t,
+                                        cx,
+                                    )),
                             ),
                     )
                     .children(
@@ -1556,6 +1785,16 @@ impl AgentEditor {
                             .is_empty()
                             .then(|| empty_rows("No environment overrides", t)),
                     )
+                    .children((!self.environment.is_empty()).then(|| {
+                        div()
+                            .flex()
+                            .gap(px(8.))
+                            .pr(px(32.))
+                            .text_size(px(10.5))
+                            .text_color(t.text_muted)
+                            .child(div().w(px(150.)).flex_shrink_0().child("NAME"))
+                            .child(div().flex_1().child("VALUE"))
+                    }))
                     .children(
                         self.environment
                             .iter()
@@ -1568,6 +1807,7 @@ impl AgentEditor {
                                         .into_any_element(),
                                     EnvironmentValue::Sensitive { input, .. } => {
                                         Input::new(&input.state)
+                                            .small()
                                             .aria_label("Sensitive value")
                                             .font_family(mono.clone())
                                             .prefix(
@@ -1585,6 +1825,7 @@ impl AgentEditor {
                                     .child(
                                         div().w(px(150.)).flex_shrink_0().child(
                                             Input::new(&variable.name.state)
+                                                .small()
                                                 .aria_label("Variable name")
                                                 .font_family(mono.clone()),
                                         ),
@@ -1603,50 +1844,38 @@ impl AgentEditor {
 
     fn security(&self, t: RsshTokens, cx: &Context<AppView>) -> Div {
         const LABEL: &str = "Disable built-in local tools when supported";
-        stack().gap(px(8.)).child(form_title("Security", t)).child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(12.))
-                .px(px(12.))
-                .py(px(10.))
-                .rounded(px(8.))
-                .border_1()
-                .border_color(t.border_subtle)
-                .bg(t.bg_sidebar)
-                .child(
-                    stack().gap(px(2.)).child(field_caption(LABEL, t)).child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(t.text_muted)
-                            .child("Recommended for Strict Remote isolation"),
-                    ),
-                )
-                .child(agent_switch(
-                    "agent-disable-local-tools",
-                    LABEL,
-                    self.profile.disable_builtin_local_tools,
-                    AgentSettingsAction::SetLocalToolsDisabled,
-                    cx,
-                )),
-        )
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .child(
+                stack().gap(px(5.)).child(field_caption(LABEL, t)).child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(t.text_muted)
+                        .child("Recommended for Strict Remote isolation"),
+                ),
+            )
+            .child(agent_switch(
+                "agent-disable-local-tools",
+                LABEL,
+                self.profile.disable_builtin_local_tools,
+                AgentSettingsAction::SetLocalToolsDisabled,
+                cx,
+            ))
     }
 }
 
-fn render_handshake(status: &HandshakeStatus, t: RsshTokens, cx: &Context<AppView>) -> Div {
-    let card = stack()
-        .gap(px(8.))
-        .p(px(12.))
-        .rounded(px(8.))
-        .border_1()
-        .child(form_title("ACP Handshake", t));
-
+fn render_handshake(
+    status: &HandshakeStatus,
+    stderr_scroll: &ScrollHandle,
+    t: RsshTokens,
+    cx: &Context<AppView>,
+) -> Div {
+    let card = stack();
     let HandshakeStatus::Finished { result, .. } = status else {
-        return card
-            .border_color(t.border_subtle)
-            .bg(t.bg_app)
-            .child(empty_rows("Testing…", t));
+        return card.child(div().text_color(t.text_muted).child("Testing…"));
     };
     match result {
         Ok(report) => {
@@ -1655,71 +1884,119 @@ fn render_handshake(status: &HandshakeStatus, t: RsshTokens, cx: &Context<AppVie
                 .agent_version
                 .as_ref()
                 .map_or_else(|| name.to_owned(), |version| format!("{name} · {version}"));
-            card.border_color(t.status_connected.opacity(0.3))
-                .child(div().flex().child(diagnostic_badge(
-                    "Connected",
-                    t.status_connected,
-                    t.status_connected.opacity(0.12),
-                )))
-                .child(diagnostic_row(
-                    "Protocol",
-                    div().child(report.protocol_version.to_string()),
-                    t,
-                ))
-                .child(diagnostic_row("Agent", div().min_w_0().child(agent), t))
-                .child(diagnostic_row(
-                    "MCP",
-                    div().flex().flex_wrap().gap(px(4.)).children(
-                        [
-                            ("HTTP", report.supports_http_mcp),
-                            ("SSE", report.supports_sse_mcp),
-                        ]
-                        .into_iter()
-                        .map(|(transport, supported)| {
-                            let (label, fg, bg) = if supported {
-                                (
-                                    format!("{transport} supported"),
-                                    t.status_connected,
-                                    t.status_connected.opacity(0.12),
-                                )
-                            } else {
-                                (format!("{transport} unavailable"), t.text_muted, t.bg_app)
-                            };
-                            diagnostic_badge(label, fg, bg)
-                        }),
-                    ),
-                    t,
-                ))
-                .children(render_stderr(&report.stderr_tail, t, cx))
+            card.child(div().flex().child(diagnostic_badge(
+                "Connected",
+                t.status_connected,
+                t.status_connected.opacity(0.12),
+            )))
+            .child(diagnostic_row(
+                "Protocol",
+                div().child(report.protocol_version.to_string()),
+                t,
+            ))
+            .child(diagnostic_row("Agent", div().min_w_0().child(agent), t))
+            .child(diagnostic_row(
+                "MCP",
+                div().flex().flex_wrap().gap(px(4.)).children(
+                    [
+                        ("HTTP", report.supports_http_mcp),
+                        ("SSE", report.supports_sse_mcp),
+                    ]
+                    .into_iter()
+                    .map(|(transport, supported)| {
+                        let (label, fg, bg) = if supported {
+                            (
+                                format!("{transport} supported"),
+                                t.status_connected,
+                                t.status_connected.opacity(0.12),
+                            )
+                        } else {
+                            (format!("{transport} unavailable"), t.text_muted, t.bg_app)
+                        };
+                        diagnostic_badge(label, fg, bg)
+                    }),
+                ),
+                t,
+            ))
+            .children(render_stderr(&report.stderr_tail, stderr_scroll, t, cx))
         }
         Err(error) => {
             let (message, stderr) = error.split_once("\nAgent stderr:\n").unwrap_or((error, ""));
-            card.bg(t.status_error.opacity(0.10))
-                .border_color(t.status_error.opacity(0.30))
-                .child(div().text_color(t.status_error).child(message.to_owned()))
-                .children(render_stderr(stderr, t, cx))
+            card.child(
+                div()
+                    .bg(t.status_error.opacity(0.10))
+                    .rounded(px(6.))
+                    .px(px(10.))
+                    .py(px(8.))
+                    .text_color(t.status_error)
+                    .child(message.to_owned()),
+            )
+            .children(render_stderr(stderr, stderr_scroll, t, cx))
         }
     }
 }
 
-fn render_stderr(stderr: &str, t: RsshTokens, cx: &Context<AppView>) -> Option<Div> {
+fn render_stderr(
+    stderr: &str,
+    scroll: &ScrollHandle,
+    t: RsshTokens,
+    cx: &Context<AppView>,
+) -> Option<Div> {
     (!stderr.trim().is_empty()).then(|| {
         stack()
             .gap(px(4.))
             .child(div().text_color(t.text_muted).child("stderr"))
-            .child(
+            .child(nested_scroll_area(
+                "agent-handshake-stderr",
                 div()
-                    .id("agent-handshake-stderr")
                     .max_h(px(140.))
-                    .overflow_y_scroll()
                     .p(px(8.))
+                    .pr(px(14.))
                     .bg(t.bg_canvas)
                     .rounded(px(6.))
                     .font_family(cx.theme().mono_font_family.clone())
                     .text_size(px(11.5))
-                    .child(stderr.to_owned()),
-            )
+                    .child(div().flex_shrink_0().child(stderr.to_owned())),
+                scroll,
+            ))
     })
+}
+
+fn nested_scroll_area(
+    id: &'static str,
+    viewport: Div,
+    scroll: &ScrollHandle,
+) -> gpui_kit::Stateful<Div> {
+    let transparent = gpui_kit::transparent_black();
+    div()
+        .id(id)
+        .relative()
+        .child(
+            viewport
+                .id("viewport")
+                .flex()
+                .flex_col()
+                .overflow_y_scroll()
+                .lock_scroll_axis()
+                .track_scroll(scroll)
+                // GPUI's native handler updates this viewport before the bubble callback.
+                .on_scroll(|_, _, cx| cx.stop_propagation()),
+        )
+        .child(
+            div().absolute().inset_0().child(
+                Scrollbar::vertical(scroll)
+                    .mode(ScrollbarMode::Always)
+                    .viewport_from_layout()
+                    .styles(|styles| {
+                        styles.track(|track| {
+                            track
+                                .width(px(10.))
+                                .bg(transparent)
+                                .border_color(transparent)
+                        })
+                    }),
+            ),
+        )
 }
 
 fn diagnostic_row(label: &'static str, value: Div, t: RsshTokens) -> Div {
@@ -1756,27 +2033,44 @@ fn section_caption(label: &'static str, size: f32, t: RsshTokens) -> Div {
         .child(label)
 }
 
-fn form_title(label: &'static str, t: RsshTokens) -> Div {
-    field_caption(label, t).text_size(px(13.))
+fn form_group(label: &'static str, content: Div, is_dark: bool, t: RsshTokens) -> Div {
+    super::settings_group(label, content.p(px(14.)), is_dark, t).flex_shrink_0()
+}
+
+fn profile_badge() -> Div {
+    div()
+        .flex_shrink_0()
+        .text_size(px(10.))
+        .font_weight(FontWeight::MEDIUM)
+        .px(px(5.))
+        .py(px(1.))
+        .rounded(px(4.))
 }
 
 fn field_caption(label: &'static str, t: RsshTokens) -> Div {
     div()
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(t.text_primary)
+        .text_size(px(12.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(t.text_secondary)
         .child(label)
 }
 
 fn agent_field(label: &'static str, input: Input, t: RsshTokens) -> Div {
     stack()
-        .gap(px(4.))
+        .gap(px(5.))
         .child(field_caption(label, t))
-        .child(input.aria_label(label))
+        .child(input.small().aria_label(label))
 }
 
 fn empty_rows(message: &'static str, t: RsshTokens) -> Div {
     div()
-        .text_size(px(11.))
+        .bg(t.bg_app)
+        .rounded(px(6.))
+        .border_1()
+        .border_color(t.border_subtle)
+        .px(px(10.))
+        .py(px(8.))
+        .text_size(px(11.5))
         .text_color(t.text_muted)
         .child(message)
 }
@@ -1837,33 +2131,32 @@ fn agent_button(
     agent_action(id, action, cx).label(label).small().compact()
 }
 
-fn agent_choice(button: Button, selected: bool, t: RsshTokens, cx: &Context<AppView>) -> Button {
-    button
+fn agent_add_button(
+    id: &'static str,
+    label: &'static str,
+    action: AgentSettingsAction,
+    t: RsshTokens,
+    cx: &Context<AppView>,
+) -> Button {
+    agent_action(id, action, cx)
         .custom(
             ButtonCustomVariant::new(cx)
+                .color(t.border_subtle)
                 .foreground(t.text_secondary)
                 .hover_foreground(t.text_primary)
                 .hover(t.bg_hover)
                 .active(t.bg_active),
         )
+        .small()
+        .compact()
+        .h(px(24.))
+        .px(px(8.))
+        .rounded(px(6.))
+        .bg(t.bg_elevated)
         .border_1()
-        .selected(selected)
-        .toggled(selected)
-        .bg(if selected {
-            t.bg_active
-        } else {
-            cx.theme().transparent
-        })
-        .border_color(if selected {
-            t.border_strong
-        } else {
-            cx.theme().transparent
-        })
-        .text_color(if selected {
-            t.text_primary
-        } else {
-            t.text_secondary
-        })
+        .border_color(t.border_subtle)
+        .accessibility_label(label)
+        .child(div().text_size(px(11.5)).child(label))
 }
 
 fn agent_switch(
@@ -1902,10 +2195,161 @@ fn remove_row_button(
 mod window_tests {
     use std::{cell::Cell, rc::Rc};
 
-    use gpui_kit::App;
+    use gpui_kit::{
+        App, Bounds, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, PlatformInput, Point,
+        ScrollDelta, ScrollEvent, point,
+    };
+    use rssh_acp::SessionModelCatalog;
 
     use super::*;
     use crate::window_tests::{run_in_test_process, with_window};
+
+    thread_local! {
+        pub(super) static CLEAR_MODEL_BOUNDS: Cell<Option<Bounds<Pixels>>> = const { Cell::new(None) };
+        pub(super) static LAST_MODEL_BOUNDS: Cell<Option<Bounds<Pixels>>> = const { Cell::new(None) };
+    }
+
+    fn redraw(window: &mut Window, cx: &mut App) {
+        window.refresh();
+        window.draw(cx).clear(cx);
+    }
+
+    fn scroll(window: &mut Window, cx: &mut App, position: Point<Pixels>, lines: f32) {
+        window.dispatch_event(
+            PlatformInput::Scroll(ScrollEvent {
+                position,
+                delta: ScrollDelta::Lines(point(0., lines)),
+                ..Default::default()
+            }),
+            cx,
+        );
+        redraw(window, cx);
+    }
+
+    fn click(window: &mut Window, cx: &mut App, position: Point<Pixels>) {
+        window.dispatch_event(
+            PlatformInput::MouseDown(MouseDownEvent {
+                position,
+                button: MouseButton::Left,
+                click_count: 1,
+                ..Default::default()
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            PlatformInput::MouseUp(MouseUpEvent {
+                position,
+                button: MouseButton::Left,
+                click_count: 1,
+                ..Default::default()
+            }),
+            cx,
+        );
+        redraw(window, cx);
+    }
+
+    #[test]
+    fn default_model_list_scrolls_independently_and_supports_select_and_clear() {
+        run_in_test_process(
+            concat!(
+                module_path!(),
+                "::default_model_list_scrolls_independently_and_supports_select_and_clear"
+            ),
+            || {
+                with_window(|app, window, cx| {
+                    let options = ["Alpha", "Beta"]
+                        .into_iter()
+                        .cycle()
+                        .take(21)
+                        .enumerate()
+                        .map(|(index, provider)| ModelOption {
+                            value: format!("{provider}/model-{index}"),
+                            label: format!("Model {index}"),
+                            group: Some(provider.into()),
+                            description: None,
+                        })
+                        .collect();
+                    let (form, list, input) = app.update(cx, |app, cx| {
+                        app.agent.profile_id = Some(app.agent_profile().unwrap().id);
+                        app.agent.publish_models_for_test(SessionModelCatalog {
+                            config_id: "model".into(),
+                            current_value: String::new(),
+                            options,
+                        });
+                        app.open_agent_settings(window, cx);
+                        let settings = app.agent_settings_mut().unwrap();
+                        (
+                            settings.form_scroll.clone(),
+                            settings.model_scroll.clone(),
+                            settings
+                                .editor
+                                .as_ref()
+                                .unwrap()
+                                .default_model
+                                .state
+                                .clone(),
+                        )
+                    });
+                    redraw(window, cx);
+
+                    assert!(form.max_offset().y > px(0.), "form must be scrollable");
+                    assert!(
+                        list.max_offset().y > px(0.),
+                        "models must overflow the list"
+                    );
+                    // Bring the whole model viewport into the form, with room for Clear.
+                    let adjustment =
+                        (list.bounds().bottom() - form.bounds().bottom() + px(12.)).max(px(12.));
+                    form.set_offset(point(px(0.), -adjustment));
+                    redraw(window, cx);
+                    assert!(list.bounds().intersects(&form.bounds()));
+                    let over_list = list.bounds().intersect(&form.bounds()).center();
+                    let form_start = form.offset();
+                    let list_start = list.offset().y;
+
+                    scroll(window, cx, over_list, -3.);
+                    assert!(list.offset().y < list_start);
+                    assert_eq!(form.offset(), form_start);
+
+                    scroll(window, cx, over_list, -100.);
+                    let list_bottom = list.offset();
+                    assert_eq!(list_bottom.y, -list.max_offset().y);
+                    assert_eq!(form.offset(), form_start);
+                    scroll(window, cx, over_list, -3.);
+                    assert_eq!(list.offset(), list_bottom);
+                    assert_eq!(
+                        form.offset(),
+                        form_start,
+                        "wheel at list limit reached form"
+                    );
+
+                    let row = LAST_MODEL_BOUNDS
+                        .get()
+                        .expect("last model row was laid out");
+                    assert!(list.bounds().contains(&row.center()));
+                    assert!(form.bounds().contains(&row.center()));
+                    click(window, cx, row.center());
+                    // Alpha was discovered first and must be grouped before Beta,
+                    // even though the final catalog entry is an Alpha model.
+                    assert_eq!(input.read(cx).value().as_str(), "Beta/model-19");
+
+                    let clear = CLEAR_MODEL_BOUNDS
+                        .get()
+                        .expect("Clear appeared after selection");
+                    assert!(form.bounds().contains(&clear.center()));
+                    click(window, cx, clear.center());
+                    assert!(input.read(cx).value().is_empty());
+                    assert!(CLEAR_MODEL_BOUNDS.get().is_none());
+
+                    let over_form = point(form.bounds().left() + px(8.), over_list.y);
+                    assert!(!list.bounds().contains(&over_form));
+                    scroll(window, cx, over_form, 3.);
+                    assert!(form.offset().y > form_start.y);
+                    assert_eq!(list.offset(), list_bottom);
+                });
+            },
+        );
+    }
 
     #[test]
     fn switching_profiles_clears_handshake_and_rejects_late_completion() {

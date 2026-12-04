@@ -169,3 +169,10 @@ RSSH 坚持 **Quiet Precision / Craft Terminal** 的克制设计语言，但现�
 - 在 VS x64 开发环境中，`cargo check -p rssh-app` 和 `cargo check -p rssh-app --tests` 均通过，零告警。`rssh-app` 的测试位于二进制目标，`cargo test -p rssh-app --bin rssh-app -- --skip window_tests` 通过 26 项，1 项依赖 OpenSSH/lrzsz 夹具的用例按原标记忽略。`cargo test -p rssh-app window_tests -- --test-threads=1` 通过 15 项。
 - §3.1–§3.4 通过静态核查。Windows 窗口测试覆盖双主题菜单与抽屉、`Esc` 消费顺序、标题栏按钮和状态、`280px` / `360px` 输入区布局，以及 Settings 草稿与诊断隔离。应用默认资源中的四个目标图标和内嵌的 Lock、Shield 均通过 SVG 栅格化验证。
 - 已同步 [UI/UX 规范](../ui-ux-spec.md) 与 [CHANGELOG](../../CHANGELOG.md)。
+
+### 二轮精修复测（2026-12-04）
+
+- 统一抽屉选择器排版，更新两种隔离卡片与 Hybrid 目录选择入口，补齐时间线拖选和复制。Agents 设置新增分组表单、独立滚动的 Provider 模型列表和 stderr，以及 ACP 握手结果自动滚动。
+- 新增 3 项 Windows 窗口回归，覆盖交错 Provider 归组、列表滚动边界与选择清空，时间线剪贴板文本与终端焦点隔离，以及隔离页签、操作按钮和警示位置切换。
+- 在 `vcvars64.bat` 初始化的 VS x64 环境中，确认 MSVC `link.exe` 优先。应用与测试目标检查均通过，零告警。非窗口测试通过 26 项、失败 0 项，原有 OpenSSH／lrzsz 夹具测试忽略 1 项。窗口测试通过 18 项、失败 0 项。
+- 已回写本轮交互规格与变更条目。 [UI/UX 规范](../ui-ux-spec.md) · [CHANGELOG](../../CHANGELOG.md)

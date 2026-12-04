@@ -21,6 +21,7 @@ use std::{
 use agent_drawer::AgentDrawerUi;
 use agent_session::{AgentSession, is_agent_drawer_shortcut};
 use dialogs::Modal;
+use gpui_kit::base::TextSelection;
 use gpui_kit::component::TitleBar;
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Bounds, ClipboardItem, Context, Entity, FocusHandle,
@@ -920,6 +921,14 @@ impl AppView {
                 (false, false, false, "escape") if self.close_agent_drawer_popup(window, cx) => {}
                 (false, false, false, "escape")
                     if self.agent.open && self.cancel_agent_turn(cx) => {}
+                (true, false, _, "c" | "C")
+                    if self.agent_drawer_ui.timeline_focus.is_focused(window) =>
+                {
+                    let text = TextSelection::selected_text(window, cx);
+                    if !text.is_empty() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    }
+                }
                 (false, false, false, "escape") | (true, false, false, "c") => {
                     if key == "c"
                         && !self.active_pane().is_some_and(|id| {
@@ -1006,10 +1015,18 @@ fn download_picker(
     window: &Window,
     starting_dir: Option<PathBuf>,
 ) -> impl Future<Output = Option<PathBuf>> + use<> {
+    folder_picker(window, "Download folder", starting_dir)
+}
+
+fn folder_picker(
+    window: &Window,
+    title: &str,
+    initial_dir: Option<PathBuf>,
+) -> impl Future<Output = Option<PathBuf>> + use<> {
     let mut picker = rfd::AsyncFileDialog::new()
         .set_parent(window)
-        .set_title("Download folder");
-    if let Some(directory) = starting_dir.filter(|path| path.is_dir()) {
+        .set_title(title);
+    if let Some(directory) = initial_dir.filter(|path| path.is_dir()) {
         picker = picker.set_directory(directory);
     }
     async move {

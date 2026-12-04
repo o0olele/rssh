@@ -1,4 +1,5 @@
 mod agent_popups;
+mod agent_timeline;
 mod server;
 mod shell_controls;
 

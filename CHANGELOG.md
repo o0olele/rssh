@@ -6,6 +6,7 @@
 
 ### Added
 
+- Agent 时间线支持拖选与一键复制消息、暂存命令和 stderr。Hybrid 新增 `Browse…` 原生目录选择入口。
 - 标题栏新增 `Agent` 抽屉切换按钮，可显示展开态、待审批数量和运行状态。
 - 新增本地 ACP Agent 协作。SSH 窗格可打开右侧抽屉，让本机 Agent 分析终端内容，并通过 Streamable HTTP MCP 或 ACP 原生接口复用当前连接的 SSH exec 和 SFTP。远端工具按窗格绑定并统一审批。默认使用严格远端模式，混合模式须在当前会话手动解锁。Settings 的 `Agents` 分页支持管理 Agent 配置和测试 ACP 握手。
 - 新增 ACP v1 模型选择。通过 Agent 抽屉或 Command Palette 的 `Switch Agent Model` 在空闲会话中切换模型，保留对话及会话授权。Settings 的 `Agents` 分页可为 Profile 保存默认模型，并从已发现的模型中快速填入。
@@ -23,12 +24,14 @@
 
 ### Changed
 
+- 统一 Agent 抽屉顶部三个选择器的排版，重做 Strict Remote／Hybrid 隔离卡片。Agents 设置采用分组卡片、`2×2` Adapter 网格与按 Provider 分组的默认模型候选。ACP 握手完成后自动滚至诊断结果。
 - 精修会话标签右键菜单。Settings 采用固定顶栏与双栏 Agent Profile 编辑器，Agent 抽屉使用浮层选择器、分层消息时间线和一体化输入区。
 - DSH、Codex 和 Claude ACP 会复用本机 Agent 的凭证及配置，并继承代理和自定义 CA 环境。Codex 和 Claude 优先使用已安装的 ACP 适配器。
 - 精修会话栏色标、`Ctrl+K` 胶囊、Launchpad 和浮层。清理未使用的依赖声明，并将仅用于 SSH 指纹测试的依赖移入 `dev-dependencies`。
 
 ### Fixed
 
+- 阻止默认模型列表和握手 stderr 的滚轮事件传到外层表单。时间线聚焦时由时间线处理复制快捷键，暂存命令复制保留命令原文。打开隔离浮层时隐藏头部重复警示。
 - 会话标签右键菜单优先消费 `Esc`，保留终端搜索、文件传输和 Agent 轮次。切换或编辑 Agent Profile 会清理旧草稿的 ACP 握手诊断。
 - 修复 Windows 终端复制与粘贴。`Ctrl+Shift+C/V` 按终端焦点处理，空白选区保留现有剪贴板内容。支持 `Ctrl+Insert` 复制、`Shift+Insert` 粘贴，以及非远端鼠标报告模式下右键复制并清除选区或粘贴。
 - 修复传输期间会话搜索框的 `Ctrl+C` 被抢占的问题。表单保留常规编辑快捷键，终端聚焦时 `Ctrl+C` 继续中断远端命令或取消传输。

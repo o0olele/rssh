@@ -180,6 +180,11 @@ impl AgentSession {
         self.discovered_models.get(&profile_id)
     }
 
+    #[cfg(all(test, target_os = "windows"))]
+    pub(crate) fn publish_models_for_test(&mut self, catalog: SessionModelCatalog) {
+        self.apply(AcpUiEvent::ModelsUpdated(catalog));
+    }
+
     pub(crate) fn forget_discovered_models(&mut self, profile_id: Uuid) {
         self.discovered_models.remove(&profile_id);
     }

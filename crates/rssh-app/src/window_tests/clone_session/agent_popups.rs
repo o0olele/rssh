@@ -1,8 +1,87 @@
 use gpui_kit::MouseButton;
 use rssh_acp::{AcpSessionState, ModelOption, SessionModelCatalog};
-use rssh_config::{AgentIsolationMode, ThemeChoice};
+use rssh_config::{AgentAdapterKind, AgentIsolationMode, AgentProfile, ThemeChoice};
+use windows::Win32::UI::Accessibility::{UIA_ButtonControlTypeId, UIA_TabItemControlTypeId};
 
 use super::{run_window, server};
+
+#[test]
+fn isolation_popup_switches_modes_and_moves_the_local_tools_warning() {
+    const WARNING: &str = "This adapter can run built-in local tools outside RSSH approval.";
+    const START_STRICT: &str = "Start Strict Remote";
+    const UNLOCK_HYBRID: &str = "Unlock Hybrid";
+    const BROWSE: &str = "Browse…";
+    run_window(
+        concat!(
+            module_path!(),
+            "::isolation_popup_switches_modes_and_moves_the_local_tools_warning"
+        ),
+        async |ui| {
+            let server = server::Server::start(1);
+            let pane = ui.start(server.profile("Agent isolation target"));
+            ui.connected(pane).await;
+            ui.update(|view, _, cx| {
+                view.update(cx, |app, cx| {
+                    let profile = AgentProfile::new("Test agent", AgentAdapterKind::Custom, "");
+                    app.agent.profile_id = Some(profile.id);
+                    app.agent_profiles.push(profile);
+                    app.agent.open = true;
+                    app.settings.agent_default_isolation_mode = AgentIsolationMode::StrictRemote;
+                    cx.notify();
+                });
+            });
+
+            let trigger = ui.control("Strict").await;
+            let header_warning = ui.control(WARNING).await;
+            ui.click_control(&trigger, MouseButton::Left);
+            let strict = ui.control("Strict Remote").await;
+            let hybrid = ui.control("Hybrid").await;
+            assert_eq!(strict.kind, UIA_TabItemControlTypeId);
+            assert_eq!(hybrid.kind, UIA_TabItemControlTypeId);
+            let start = ui.control(START_STRICT).await;
+            assert_eq!(start.kind, UIA_ButtonControlTypeId);
+            assert!(start.enabled);
+            ui.controls(
+                "only the warning inside the Strict Remote card",
+                |controls| {
+                    let mut warnings = controls.iter().filter(|control| control.name == WARNING);
+                    warnings.next().is_some_and(|warning| warning.y > strict.y)
+                        && warnings.next().is_none()
+                },
+            )
+            .await;
+            ui.hidden(BROWSE).await;
+
+            ui.click_control(&hybrid, MouseButton::Left);
+            let unlock = ui.control(UNLOCK_HYBRID).await;
+            assert_eq!(unlock.kind, UIA_ButtonControlTypeId);
+            assert!(unlock.enabled);
+            ui.control(BROWSE).await;
+            ui.hidden(START_STRICT).await;
+            ui.hidden(WARNING).await;
+            ui.click_control(&unlock, MouseButton::Left);
+            ui.update(|view, _, cx| {
+                let app = view.read(cx);
+                assert_eq!(app.agent.isolation, AgentIsolationMode::StrictRemote);
+                assert_eq!(
+                    app.toast.as_ref().map(|toast| toast.message.as_str()),
+                    Some("Enter an absolute local directory to unlock Hybrid")
+                );
+            });
+
+            let strict = ui.control("Strict Remote").await;
+            ui.click_control(&strict, MouseButton::Left);
+            ui.control(START_STRICT).await;
+            ui.hidden(UNLOCK_HYBRID).await;
+            ui.hidden(BROWSE).await;
+            let cancel = ui.control("Cancel").await;
+            ui.click_control(&cancel, MouseButton::Left);
+            ui.hidden(START_STRICT).await;
+            let restored = ui.control(WARNING).await;
+            assert_eq!(restored.y, header_warning.y);
+        },
+    );
+}
 
 #[test]
 fn agent_drawer_popups_close_on_escape() {

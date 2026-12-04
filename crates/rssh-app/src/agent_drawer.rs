@@ -1,27 +1,30 @@
 use std::{cell::Cell, collections::HashSet, path::PathBuf, rc::Rc};
 
 use gpui_kit::assets::{IconName as AssetIconName, icon_assets};
+use gpui_kit::base::SelectableText;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AppContext as _, AssetSource as _, Bounds, Context, Div, DragMoveEvent, ElementId,
-    Entity, FocusHandle, FontWeight, Hsla, InteractiveElement as _, IntoElement, MouseButton,
-    MouseDownEvent, MouseUpEvent, ParentElement as _, Pixels, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, font, px,
+    AnyElement, AppContext as _, AssetSource as _, Bounds, ClipboardItem, Context, Div,
+    DragMoveEvent, ElementId, Entity, FocusHandle, FontWeight, Hsla, InteractiveElement as _,
+    IntoElement, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement as _, Pixels, Render,
+    Role, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, Window, div, font, px, relative, white,
 };
 use rssh_acp::{
     AcpSessionState, ApprovalDecision, ApprovalRequest, ApprovalScope, ModelOption, SessionBinding,
     SessionModelCatalog, TargetBinding, ToolCallStatus,
 };
-use rssh_config::{AgentAdapterKind, AgentIsolationMode, AgentProfile};
+use rssh_config::{AgentAdapterKind, AgentIsolationMode, AgentProfile, ThemeChoice};
 use rssh_ssh::ConnectionPhase;
 
 use crate::{
     AppView,
     agent_session::{AgentContextKind, AgentEntry, ApprovalStatus, StageStatus},
+    folder_picker,
     shell::phase_label,
     theme::RsshTokens,
 };
@@ -29,6 +32,8 @@ use crate::{
 const MIN_WIDTH: f32 = 280.;
 const MAX_WIDTH: f32 = 560.;
 const MAX_POPUP_CONTENT_HEIGHT: f32 = 238.; // Together with the surface border, 240px.
+const ADAPTER_LOCAL_TOOLS_WARNING: &str =
+    "This adapter can run built-in local tools outside RSSH approval.";
 
 icon_assets!(pub(crate) DrawerAssets, [Shield]);
 
@@ -43,12 +48,14 @@ pub(crate) struct AgentDrawerUi {
     prompt: Entity<TextareaState>,
     local_directory: Entity<InputState>,
     scroll: ScrollHandle,
+    pub(crate) timeline_focus: FocusHandle,
     resize: Option<DrawerResize>,
     pick_profile: bool,
     selected_profile_focus: FocusHandle,
     pub(crate) agent_model_picker_open: bool,
     selected_model_focus: FocusHandle,
     mode_picker: Option<(AgentIsolationMode, TargetBinding)>,
+    directory_picker: Option<Task<()>>,
     popup_anchor: Rc<Cell<Option<Bounds<Pixels>>>>,
     popup_scroll: ScrollHandle,
     expanded_entries: HashSet<usize>,
@@ -66,14 +73,16 @@ impl AgentDrawerUi {
                     .submit_on_enter(true)
             }),
             local_directory: cx
-                .new(|cx| InputState::new(window, cx).placeholder("Absolute local directory")),
+                .new(|cx| InputState::new(window, cx).placeholder(r"C:\path\to\workspace")),
             scroll: ScrollHandle::new(),
+            timeline_focus: cx.focus_handle(),
             resize: None,
             pick_profile: false,
             selected_profile_focus: cx.focus_handle(),
             agent_model_picker_open: false,
             selected_model_focus: cx.focus_handle(),
             mode_picker: None,
+            directory_picker: None,
             popup_anchor: Rc::new(Cell::new(None)),
             popup_scroll: ScrollHandle::new(),
             expanded_entries: HashSet::new(),
@@ -84,6 +93,7 @@ impl AgentDrawerUi {
 
     pub(crate) fn invalidate(&mut self) {
         self.mode_picker = None;
+        self.directory_picker = None;
         self.close_model_picker();
     }
 
@@ -112,6 +122,13 @@ impl AgentDrawerUi {
         if self.scroll.max_offset().y + self.scroll.offset().y <= px(24.) {
             self.scroll.scroll_to_bottom();
         }
+    }
+
+    #[cfg(all(test, target_os = "windows"))]
+    pub(crate) fn timeline_entry_bounds_for_test(&self, index: usize) -> Bounds<Pixels> {
+        self.scroll
+            .bounds_for_item(index)
+            .expect("Agent timeline entry is rendered")
     }
 }
 
@@ -200,7 +217,7 @@ impl AppView {
             self.show_toast(status.into(), None, cx);
         } else {
             let index = self.agent_drawer_models().map_or(0, |models| {
-                model_picker_rows(models)
+                model_picker_rows(&models.options)
                     .iter()
                     .position(|row| matches!(row, ModelPickerRow::Option(_, option) if option.value == models.current_value))
                     .unwrap_or(0)
@@ -484,9 +501,9 @@ impl AppView {
         let profile_button = drawer_capsule(
             "agent-profile-picker",
             profile_label,
-            t.text_primary,
             None,
             ui.pick_profile,
+            false,
             t,
             cx,
         )
@@ -500,22 +517,16 @@ impl AppView {
         }));
         let hybrid = self.agent.isolation == AgentIsolationMode::Hybrid;
         let mode_label = if hybrid { "Hybrid" } else { "Strict" };
-        let mode_color = if hybrid {
-            t.status_connecting
-        } else {
-            t.text_secondary
-        };
         let mode_button = drawer_capsule(
             "agent-isolation-mode",
             mode_label,
-            mode_color,
             Some(self.agent.isolation),
             matches!(popup, Some(DrawerPopup::Isolation)),
+            active.is_none(),
             t,
             cx,
         )
         .tooltip("Change isolation mode")
-        .disabled(active.is_none())
         .on_click(cx.listener(|app, _, window, cx| {
             if matches!(
                 app.agent_drawer_popup(app.active_agent_target().as_ref()),
@@ -537,12 +548,6 @@ impl AppView {
             }
             cx.notify();
         }));
-        let hybrid_unlock_open = matches!(popup, Some(DrawerPopup::Isolation))
-            && ui
-                .mode_picker
-                .as_ref()
-                .is_some_and(|(mode, _)| *mode == AgentIsolationMode::Hybrid);
-
         div()
             .flex()
             .flex_col()
@@ -652,12 +657,9 @@ impl AppView {
                     .child(mode_button),
             )
             .when(
-                !hybrid_unlock_open
-                    && profile.is_some_and(|profile| {
-                        hybrid
-                            || profile.adapter_kind != AgentAdapterKind::ClaudeAgentAcp
-                            || !profile.disable_builtin_local_tools
-                    }),
+                !matches!(popup, Some(DrawerPopup::Isolation))
+                    && profile
+                        .is_some_and(|profile| hybrid || adapter_can_run_local_tools(profile)),
                 |header| {
                     header.child(
                         div()
@@ -665,9 +667,10 @@ impl AppView {
                             .py(px(5.))
                             .text_size(px(11.))
                             .text_color(t.status_connecting)
-                            .child(
-                                "This adapter can run built-in local tools outside RSSH approval.",
-                            ),
+                            .child(gpui_kit::text!(
+                                id = "agent-header-local-tools-warning",
+                                ADAPTER_LOCAL_TOOLS_WARNING
+                            )),
                     )
                 },
             )
@@ -714,6 +717,9 @@ impl AppView {
             .border_1()
             .border_color(t.border_subtle_solid)
             .shadow_lg()
+            .when(matches!(popup, DrawerPopup::Isolation), |surface| {
+                surface.on_scroll(|_, _, cx| cx.stop_propagation())
+            })
             .on_mouse_down_out(cx.listener(move |app, event: &MouseDownEvent, _, cx| {
                 // Keep the current trigger's normal toggle behavior and let other clicks through.
                 if !anchor
@@ -753,16 +759,14 @@ impl AppView {
         drawer_capsule(
             "agent-model-picker",
             label,
-            t.text_secondary,
             None,
             self.agent_drawer_ui.agent_model_picker_open && !disabled,
+            disabled,
             t,
             cx,
         )
         .accessibility_id("agent-model-picker")
         .tooltip(tooltip)
-        .disabled(disabled)
-        .when(disabled, |button| button.opacity(0.5))
         .on_click(cx.listener(|app, _, window, cx| {
             if app.agent_drawer_ui.agent_model_picker_open {
                 app.close_agent_drawer_popup(window, cx);
@@ -784,41 +788,45 @@ impl AppView {
             .position(|option| option.value == models.current_value)
             .unwrap_or_default();
         picker_list("agent-model-options", &self.agent_drawer_ui.popup_scroll).children(
-            model_picker_rows(models).into_iter().map(|row| match row {
-                ModelPickerRow::Group(index, label) => small_text(label.to_owned(), t.text_muted)
-                    .id(("agent-model-group", index))
-                    .flex_shrink_0()
-                    .px(px(8.))
-                    .pt(px(4.))
-                    .truncate()
-                    .into_any_element(),
-                ModelPickerRow::Option(index, option) => {
-                    let value = option.value.clone();
-                    let selected = value == models.current_value;
-                    let tooltip = match option.group.as_deref() {
-                        Some(group) => format!("{} · {group}", option.label),
-                        None => option.label.clone(),
-                    };
-                    picker_option(
-                        ("agent-model-option", index as u64),
-                        &option.label,
-                        selected,
-                        t,
-                        cx,
-                    )
-                    .accessibility_id(format!("agent-model-option-{index}"))
-                    .tooltip(tooltip)
-                    .when(index == focused_index, |button| {
-                        button.track_focus(&self.agent_drawer_ui.selected_model_focus)
-                    })
-                    .on_click(cx.listener(move |app, _, window, cx| {
-                        if app.close_agent_drawer_popup(window, cx) {
-                            app.select_model(value.clone(), cx);
-                        }
-                    }))
-                    .into_any_element()
-                }
-            }),
+            model_picker_rows(&models.options)
+                .into_iter()
+                .map(|row| match row {
+                    ModelPickerRow::Group(index, label) => {
+                        small_text(label.to_owned(), t.text_muted)
+                            .id(("agent-model-group", index))
+                            .flex_shrink_0()
+                            .px(px(8.))
+                            .pt(px(4.))
+                            .truncate()
+                            .into_any_element()
+                    }
+                    ModelPickerRow::Option(index, option) => {
+                        let value = option.value.clone();
+                        let selected = value == models.current_value;
+                        let tooltip = match option.group.as_deref() {
+                            Some(group) => format!("{} · {group}", option.label),
+                            None => option.label.clone(),
+                        };
+                        picker_option(
+                            ("agent-model-option", index as u64),
+                            &option.label,
+                            selected,
+                            t,
+                            cx,
+                        )
+                        .accessibility_id(format!("agent-model-option-{index}"))
+                        .tooltip(tooltip)
+                        .when(index == focused_index, |button| {
+                            button.track_focus(&self.agent_drawer_ui.selected_model_focus)
+                        })
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            if app.close_agent_drawer_popup(window, cx) {
+                                app.select_model(value.clone(), cx);
+                            }
+                        }))
+                        .into_any_element()
+                    }
+                }),
         )
     }
 
@@ -867,115 +875,300 @@ impl AppView {
         t: RsshTokens,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let locked = mode == AgentIsolationMode::Hybrid;
-        let expected = target.clone();
+        let light = self.settings.theme == ThemeChoice::PorcelainMist;
+        let hybrid = mode == AgentIsolationMode::Hybrid;
+        let (label, background, hover) = if hybrid {
+            ("Unlock Hybrid", t.status_error, t.status_error.opacity(0.9))
+        } else {
+            ("Start Strict Remote", t.accent_primary, t.accent_hover)
+        };
+        let confirm_target = target.clone();
+        let segments = div()
+            .id("agent-mode-choices")
+            .role(Role::TabList)
+            .aria_label("Isolation mode")
+            .flex()
+            .flex_row()
+            .flex_shrink_0()
+            .gap(px(3.))
+            .p(px(3.))
+            .rounded(px(8.))
+            .bg(t.bg_app)
+            .border_1()
+            .border_color(t.border_subtle)
+            .children(
+                [AgentIsolationMode::StrictRemote, AgentIsolationMode::Hybrid]
+                    .into_iter()
+                    .map(|choice| {
+                        isolation_segment(choice, choice == mode, light, t).on_click(cx.listener(
+                            move |app, _, window, cx| {
+                                if let Some((selected, _)) = &mut app.agent_drawer_ui.mode_picker {
+                                    *selected = choice;
+                                    if choice == AgentIsolationMode::Hybrid {
+                                        app.agent_drawer_ui
+                                            .local_directory
+                                            .update(cx, |field, cx| field.focus(window, cx));
+                                    }
+                                    cx.notify();
+                                }
+                            },
+                        ))
+                    }),
+            );
+        let endpoint_badge = div()
+            .flex()
+            .flex_row()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(6.))
+            .bg(if light { t.bg_app } else { t.bg_sidebar })
+            .rounded(px(7.))
+            .border_1()
+            .border_color(t.border_subtle)
+            .px(px(9.))
+            .py(px(6.))
+            .text_size(px(11.5))
+            .child(isolation_dot(t.status_connected))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_color(t.text_muted)
+                    .child("New session on"),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.text_primary)
+                    .child(endpoint(target)),
+            );
+
         div()
             .id("agent-isolation-options")
             .min_h_0()
             .max_h(px(MAX_POPUP_CONTENT_HEIGHT))
-            .overflow_y_scroll()
             .flex()
             .flex_col()
-            .gap(px(8.))
-            .p(px(10.))
+            .gap(px(10.))
+            .p(px(12.))
             .child(
-                div().flex().flex_shrink_0().gap(px(4.)).p(px(3.)).rounded(px(6.)).bg(t.bg_canvas).children(
-                    [AgentIsolationMode::StrictRemote, AgentIsolationMode::Hybrid]
-                        .into_iter()
-                        .map(|choice| {
-                            small_button(("agent-mode-choice", choice as u64), mode_label(choice))
-                                .flex_1()
-                                .rounded(px(5.))
-                                .when(choice == mode, |button| button.secondary())
-                                .on_click(cx.listener(move |app, _, window, cx| {
-                                    if let Some((selected, _)) =
-                                        &mut app.agent_drawer_ui.mode_picker
-                                    {
-                                        *selected = choice;
-                                        if choice == AgentIsolationMode::Hybrid {
-                                            app.agent_drawer_ui
-                                                .local_directory
-                                                .update(cx, |field, cx| field.focus(window, cx));
-                                        }
-                                        cx.notify();
-                                    }
-                                }))
-                        }),
-                ),
+                div()
+                    .id("agent-isolation-body")
+                    .min_h_0()
+                    .flex_auto()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(segments)
+                    .child(endpoint_badge)
+                    .child(if hybrid {
+                        self.agent_hybrid_options(target, t, cx)
+                    } else {
+                        strict_remote_options(self.agent_profile(), t)
+                    }),
             )
-            .child(small_text(
-                format!("Starts a new session for {}", endpoint(target)),
-                t.text_secondary,
-            ))
-            .when(locked, |card| {
-                card.child(
-                    Input::new(&self.agent_drawer_ui.local_directory)
-                        .small()
-                        .aria_label("Absolute local directory"),
-                )
-                .child(small_text(
-                    "Hybrid starts in this local directory. Built-in local tools can run outside RSSH approval.",
-                    t.status_error,
-                ))
-            })
+            .child(
+                div()
+                    .pt(px(8.))
+                    .border_t_1()
+                    .border_color(t.border_subtle)
+                    .flex()
+                    .flex_row()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(
+                        isolation_action("agent-cancel-mode", "Cancel")
+                            .px(px(11.))
+                            .border_1()
+                            .border_color(t.border_subtle_solid)
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text_secondary)
+                            .hover(move |style| style.bg(t.bg_hover).text_color(t.text_primary))
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.close_agent_drawer_popup(window, cx);
+                            })),
+                    )
+                    .child(
+                        isolation_action("agent-confirm-mode", label)
+                            .px(px(12.))
+                            .bg(background)
+                            .text_color(white())
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .hover(move |style| style.bg(hover))
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                app.confirm_agent_isolation(mode, &confirm_target, window, cx);
+                            })),
+                    ),
+            )
+    }
+
+    fn agent_hybrid_options(
+        &self,
+        target: &TargetBinding,
+        t: RsshTokens,
+        cx: &Context<Self>,
+    ) -> Div {
+        let target = target.clone();
+        div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .gap(px(10.))
             .child(
                 div()
                     .flex()
-                    .flex_shrink_0()
-                    .gap_1()
-                    .flex_wrap()
+                    .flex_col()
+                    .gap(px(4.))
                     .child(
-                        small_button(
-                            "agent-confirm-mode",
-                            if locked {
-                                "Unlock Hybrid"
-                            } else {
-                                "Start Strict Remote"
-                            },
-                        )
-                        .secondary()
-                        .on_click(cx.listener(
-                            move |app, _, window, cx| {
-                                if app.active_agent_target().as_ref() != Some(&expected)
-                                    || !app.agent_drawer_ui.mode_picker.as_ref().is_some_and(
-                                        |(selected, target)| {
-                                            *selected == mode && target == &expected
-                                        },
-                                    )
-                                {
-                                    app.agent_drawer_ui.close_popups();
-                                    cx.notify();
-                                    return;
-                                }
-                                let directory = if locked {
-                                    let text = app.agent_drawer_ui.local_directory.read(cx).value();
-                                    let path = PathBuf::from(text.trim());
-                                    if !path.is_absolute() {
-                                        app.show_toast(
-                                            "Enter an absolute local directory to unlock Hybrid"
-                                                .into(),
-                                            None,
-                                            cx,
-                                        );
-                                        return;
-                                    }
-                                    Some(path)
-                                } else {
-                                    None
-                                };
-                                app.start_agent_session(mode, directory, window, cx);
-                                app.focus_agent_draft(window, cx);
-                            },
-                        )),
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text_secondary)
+                            .child("Local working directory"),
                     )
                     .child(
-                        small_button("agent-cancel-mode", "Cancel").on_click(cx.listener(
-                            |app, _, window, cx| {
-                                app.close_agent_drawer_popup(window, cx);
-                            },
-                        )),
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Input::new(&self.agent_drawer_ui.local_directory)
+                                        .small()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .aria_label("Local working directory"),
+                                ),
+                            )
+                            .child(
+                                isolation_action("agent-browse-local-directory", "Browse…")
+                                    .px(px(9.))
+                                    .bg(t.bg_sidebar)
+                                    .border_1()
+                                    .border_color(t.border_subtle_solid)
+                                    .text_size(px(11.5))
+                                    .text_color(t.text_secondary)
+                                    .hover(move |style| {
+                                        style.bg(t.bg_hover).text_color(t.text_primary)
+                                    })
+                                    .on_click(cx.listener(move |app, _, window, cx| {
+                                        app.browse_agent_directory(&target, window, cx);
+                                    })),
+                            ),
                     ),
             )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .bg(t.status_error.opacity(0.08))
+                    .border_1()
+                    .border_color(t.status_error.opacity(0.26))
+                    .rounded(px(7.))
+                    .px(px(9.))
+                    .py(px(7.))
+                    .text_size(px(11.5))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.status_error)
+                            .child("Local access unlocked"),
+                    )
+                    .child(
+                        div()
+                            .line_height(relative(1.4))
+                            .text_color(t.text_secondary)
+                            .child(
+                                "Starts in this local directory. Built-in local tools can run outside RSSH approval.",
+                            ),
+                    ),
+            )
+    }
+
+    fn isolation_target_is_current(
+        &self,
+        mode: AgentIsolationMode,
+        target: &TargetBinding,
+    ) -> bool {
+        self.active_agent_target().as_ref() == Some(target)
+            && self
+                .agent_drawer_ui
+                .mode_picker
+                .as_ref()
+                .is_some_and(|(selected, bound)| *selected == mode && bound == target)
+    }
+
+    fn browse_agent_directory(
+        &mut self,
+        target: &TargetBinding,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.agent_drawer_ui.directory_picker.is_some()
+            || !self.isolation_target_is_current(AgentIsolationMode::Hybrid, target)
+        {
+            return;
+        }
+        let target = target.clone();
+        let text = self.agent_drawer_ui.local_directory.read(cx).value();
+        let directory = PathBuf::from(text.trim());
+        let initial_dir = directory.is_absolute().then_some(directory);
+        let picker = folder_picker(window, "Local working directory", initial_dir);
+        self.agent_drawer_ui.directory_picker = Some(cx.spawn_in(window, async move |app, cx| {
+            let directory = picker.await;
+            let _ = cx.update(|window, cx| {
+                app.update(cx, |app, cx| {
+                    app.agent_drawer_ui.directory_picker = None;
+                    if let Some(directory) = directory
+                        && app.isolation_target_is_current(AgentIsolationMode::Hybrid, &target)
+                    {
+                        app.agent_drawer_ui.local_directory.update(cx, |input, cx| {
+                            input.set_value(directory.to_string_lossy().into_owned(), window, cx);
+                            input.focus(window, cx);
+                        });
+                    }
+                })
+            });
+        }));
+    }
+
+    fn confirm_agent_isolation(
+        &mut self,
+        mode: AgentIsolationMode,
+        target: &TargetBinding,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.isolation_target_is_current(mode, target) {
+            self.agent_drawer_ui.close_popups();
+            cx.notify();
+            return;
+        }
+        let directory = if mode == AgentIsolationMode::Hybrid {
+            let text = self.agent_drawer_ui.local_directory.read(cx).value();
+            Some(PathBuf::from(text.trim()))
+        } else {
+            None
+        };
+        if directory.as_ref().is_some_and(|path| !path.is_absolute()) {
+            self.show_toast(
+                "Enter an absolute local directory to unlock Hybrid".into(),
+                None,
+                cx,
+            );
+            return;
+        }
+        self.start_agent_session(mode, directory, window, cx);
+        self.focus_agent_draft(window, cx);
     }
 
     fn agent_connect_control(&self, phase: Option<ConnectionPhase>, cx: &Context<Self>) -> Button {
@@ -1091,6 +1284,15 @@ impl AppView {
         let mut show_speaker = true;
         div()
             .id("agent-timeline")
+            .track_focus(&self.agent_drawer_ui.timeline_focus)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|app, _, window, cx| {
+                    if !window.default_prevented() {
+                        app.agent_drawer_ui.timeline_focus.focus(window, cx);
+                    }
+                }),
+            )
             .min_h_0()
             .flex_1()
             .overflow_y_scroll()
@@ -1126,9 +1328,29 @@ impl AppView {
         t: RsshTokens,
         cx: &Context<Self>,
     ) -> AnyElement {
+        let text_id = index as u64;
+        let text_order = text_id * 2;
         match entry {
             AgentEntry::User { text, contexts } => {
-                div()
+                let body = div()
+                    .text_size(px(13.))
+                    .text_color(t.text_primary)
+                    .line_height(relative(1.45))
+                    .child(
+                        SelectableText::new(("agent-user-text", text_id), text.clone())
+                            .document_order(text_order),
+                    );
+                let copy = timeline_copy_button(
+                    ("agent-copy-user", text_id),
+                    "Copy message",
+                    move |app| match app.agent.entries.get(index) {
+                        Some(AgentEntry::User { text, .. }) => Some(text.clone()),
+                        _ => None,
+                    },
+                    t,
+                    cx,
+                );
+                let message = div()
                     .flex()
                     .flex_col()
                     .flex_shrink_0()
@@ -1139,26 +1361,33 @@ impl AppView {
                     .rounded(px(10.))
                     .bg(t.bg_active)
                     .border_1()
-                    .border_color(t.border_subtle)
-                    .when(!contexts.is_empty(), |message| {
-                        message.child(div().flex().flex_wrap().gap_1().children(
-                            contexts.iter().map(|kind| {
-                                let label = match kind {
-                                    AgentContextKind::Recent => "Recent 100",
-                                    _ => kind.label(),
-                                };
-                                scope_tag(label, t.accent_primary, t.accent_subtle)
-                            }),
-                        ))
-                    })
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .text_color(t.text_primary)
-                            .line_height(gpui_kit::relative(1.45))
-                            .child(text.clone()),
-                    )
-                    .into_any_element()
+                    .border_color(t.border_subtle);
+                let top = div().flex().items_start().gap_1();
+                if contexts.is_empty() {
+                    message.child(top.child(body.flex_1().min_w_0()).child(copy))
+                } else {
+                    message
+                        .child(
+                            top.child(
+                                div()
+                                    .flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex_wrap()
+                                    .gap_1()
+                                    .children(contexts.iter().map(|kind| {
+                                        let label = match kind {
+                                            AgentContextKind::Recent => "Recent 100",
+                                            _ => kind.label(),
+                                        };
+                                        scope_tag(label, t.accent_primary, t.accent_subtle)
+                                    })),
+                            )
+                            .child(copy),
+                        )
+                        .child(body)
+                }
+                .into_any_element()
             }
             AgentEntry::Message(text) => div()
                 .flex_shrink_0()
@@ -1170,19 +1399,51 @@ impl AppView {
                 .when_some(speaker, |message, speaker| {
                     message.child(
                         div()
-                            .text_size(px(11.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.text_muted)
-                            .truncate()
-                            .child(speaker.to_owned()),
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.text_muted)
+                                    .truncate()
+                                    .child(speaker.to_owned()),
+                            )
+                            .child(timeline_copy_button(
+                                ("agent-copy-response", text_id),
+                                "Copy message",
+                                move |app| {
+                                    let entries = app.agent.entries.get(index..)?;
+                                    Some(
+                                        entries
+                                            .iter()
+                                            .take_while(|entry| {
+                                                !matches!(entry, AgentEntry::User { .. })
+                                            })
+                                            .filter_map(|entry| match entry {
+                                                AgentEntry::Message(text) => Some(text.as_str()),
+                                                _ => None,
+                                            })
+                                            .collect(),
+                                    )
+                                },
+                                t,
+                                cx,
+                            )),
                     )
                 })
                 .child(
                     div()
                         .text_size(px(13.))
                         .text_color(t.text_primary)
-                        .line_height(gpui_kit::relative(1.5))
-                        .child(text.clone()),
+                        .line_height(relative(1.5))
+                        .child(
+                            SelectableText::new(("agent-response-text", text_id), text.clone())
+                                .document_order(text_order),
+                        ),
                 )
                 .into_any_element(),
             AgentEntry::Thought(text) => {
@@ -1202,11 +1463,16 @@ impl AppView {
                     ))
                     .when(expanded, |thought| {
                         thought.child(
-                            small_text(text.clone(), t.text_secondary)
-                                .ml(px(4.))
-                                .pl(px(10.))
-                                .border_l_2()
-                                .border_color(t.border_subtle),
+                            small_selectable_text(
+                                ("agent-thought-text", text_id),
+                                text.clone(),
+                                text_order,
+                                t.text_secondary,
+                            )
+                            .ml(px(4.))
+                            .pl(px(10.))
+                            .border_l_2()
+                            .border_color(t.border_subtle),
                         )
                     })
                     .into_any_element()
@@ -1242,18 +1508,23 @@ impl AppView {
                     )
                     .when(expanded, |card| {
                         card.child(
-                            small_text(format!("Call ID · {id}"), t.text_secondary)
-                                .rounded(px(6.))
-                                .bg(t.bg_canvas)
-                                .px_2()
-                                .py_1()
-                                .font(font(cx.theme().mono_font_family.clone())),
+                            small_selectable_text(
+                                ("agent-tool-call-id-text", text_id),
+                                format!("Call ID · {id}"),
+                                text_order,
+                                t.text_secondary,
+                            )
+                            .rounded(px(6.))
+                            .bg(t.bg_canvas)
+                            .px_2()
+                            .py_1()
+                            .font(font(cx.theme().mono_font_family.clone())),
                         )
                     })
                     .into_any_element()
             }
             AgentEntry::Approval { request, status } => self
-                .agent_approval_card(request, status, t, cx)
+                .agent_approval_card(request, status, text_order, t, cx)
                 .into_any_element(),
             AgentEntry::LocalBlocked { tool_name, reason } => div()
                 .flex()
@@ -1276,7 +1547,12 @@ impl AppView {
                         .font_weight(FontWeight::MEDIUM)
                         .child(tool_name.clone()),
                 )
-                .child(small_text(reason.clone(), t.text_secondary))
+                .child(small_selectable_text(
+                    ("agent-local-blocked-text", text_id),
+                    reason.clone(),
+                    text_order,
+                    t.text_secondary,
+                ))
                 .into_any_element(),
             AgentEntry::Staged {
                 command,
@@ -1330,6 +1606,7 @@ impl AppView {
         &self,
         request: &ApprovalRequest,
         status: &ApprovalStatus,
+        text_order: u64,
         t: RsshTokens,
         cx: &Context<Self>,
     ) -> Div {
@@ -1401,7 +1678,12 @@ impl AppView {
                     .font_weight(FontWeight::MEDIUM)
                     .child(request.tool_name.clone()),
             )
-            .child(small_text(request.description.clone(), t.text_secondary))
+            .child(small_selectable_text(
+                ("agent-approval-description-text", request_id),
+                request.description.clone(),
+                text_order,
+                t.text_secondary,
+            ))
             .child(
                 div()
                     .flex()
@@ -1492,6 +1774,8 @@ impl AppView {
 
         let fill_binding = binding.clone();
         let ignore_binding = binding.clone();
+        let text_id = index as u64;
+        let text_order = text_id * 2;
         div()
             .flex()
             .flex_col()
@@ -1504,13 +1788,34 @@ impl AppView {
             .p(px(10.))
             .text_color(t.text_primary)
             .child(
-                scope_tag(
-                    format!("REMOTE · {}", endpoint(&binding.target)),
-                    t.accent_primary,
-                    t.accent_subtle,
-                )
-                .max_w_full()
-                .truncate(),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        scope_tag(
+                            format!("REMOTE · {}", endpoint(&binding.target)),
+                            t.accent_primary,
+                            t.accent_subtle,
+                        )
+                        .flex_1()
+                        .min_w_0()
+                        .truncate(),
+                    )
+                    .child(timeline_copy_button(
+                        ("agent-copy-command", text_id),
+                        "Copy command",
+                        move |app| match app.agent.entries.get(index) {
+                            Some(AgentEntry::Staged {
+                                command,
+                                status: StageStatus::Pending,
+                                ..
+                            }) => Some(command.clone()),
+                            _ => None,
+                        },
+                        t,
+                        cx,
+                    )),
             )
             .child(
                 div()
@@ -1524,10 +1829,23 @@ impl AppView {
                     .text_size(px(12.))
                     .font(font(cx.theme().mono_font_family.clone()))
                     .child(div().flex_shrink_0().text_color(t.text_muted).child("$ "))
-                    .child(div().flex_1().min_w_0().child(command.to_owned())),
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            SelectableText::new(
+                                ("agent-staged-command-text", text_id),
+                                command.to_owned(),
+                            )
+                            .document_order(text_order),
+                        ),
+                    ),
             )
             .when_some(reason, |card, reason| {
-                card.child(small_text(reason.to_owned(), t.text_secondary))
+                card.child(small_selectable_text(
+                    ("agent-staged-reason-text", text_id),
+                    reason.to_owned(),
+                    text_order + 1,
+                    t.text_secondary,
+                ))
             })
             .child(
                 div()
@@ -1554,6 +1872,7 @@ impl AppView {
     fn agent_diagnostics(&self, t: RsshTokens, cx: &Context<Self>) -> Div {
         let expanded = self.agent_drawer_ui.show_diagnostics;
         let error_count = self.agent.errors.len();
+        let text_order = self.agent.entries.len() as u64 * 2;
         div()
             .flex()
             .flex_col()
@@ -1595,22 +1914,44 @@ impl AppView {
                     }),
             )
             .when(expanded, |card| {
-                card.children(
-                    self.agent
-                        .errors
-                        .iter()
-                        .map(|error| small_text(error.clone(), t.text_primary)),
-                )
+                card.children(self.agent.errors.iter().enumerate().map(|(index, error)| {
+                    small_selectable_text(
+                        ("agent-diagnostic-error-text", index as u64),
+                        error.clone(),
+                        text_order + index as u64,
+                        t.text_primary,
+                    )
+                }))
                 .when(!self.agent.stderr.is_empty(), |card| {
-                    card.child(small_text("stderr", t.text_secondary)).child(
-                        small_text(self.agent.stderr.clone(), t.text_primary)
-                            .font(font(cx.theme().mono_font_family.clone()))
-                            .rounded(px(6.))
-                            .bg(t.bg_canvas)
-                            .p_2()
-                            .max_h(px(160.))
-                            .id("agent-stderr")
-                            .overflow_y_scroll(),
+                    card.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_1()
+                            .child(small_text("stderr", t.text_secondary))
+                            .child(timeline_copy_button(
+                                "agent-copy-stderr",
+                                "Copy stderr",
+                                |app| Some(app.agent.stderr.clone()),
+                                t,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        small_selectable_text(
+                            "agent-stderr-text",
+                            self.agent.stderr.clone(),
+                            text_order + error_count as u64,
+                            t.text_primary,
+                        )
+                        .font(font(cx.theme().mono_font_family.clone()))
+                        .rounded(px(6.))
+                        .bg(t.bg_canvas)
+                        .p_2()
+                        .max_h(px(160.))
+                        .id("agent-stderr")
+                        .overflow_y_scroll(),
                     )
                 })
             })
@@ -1799,6 +2140,39 @@ fn icon_button(id: &'static str, icon: IconName, label: &'static str) -> Button 
         .flex_shrink_0()
 }
 
+fn timeline_copy_button(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    text: impl Fn(&AppView) -> Option<String> + 'static,
+    t: RsshTokens,
+    cx: &Context<AppView>,
+) -> Button {
+    Button::new(id)
+        .small()
+        .custom(
+            ButtonCustomVariant::new(cx)
+                .foreground(t.text_muted)
+                .hover_foreground(t.text_primary)
+                .hover(t.bg_hover)
+                .active(t.bg_hover),
+        )
+        .size(px(22.))
+        .p_0()
+        .rounded(px(5.))
+        .cursor_pointer()
+        .flex_shrink_0()
+        .child(Icon::new(IconName::Copy).with_size(px(12.)))
+        .tooltip(label)
+        .accessibility_label(label)
+        .on_click(cx.listener(move |app, _, _, cx| {
+            cx.stop_propagation();
+            if let Some(text) = text(app) {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                app.show_toast("Copied to clipboard".into(), None, cx);
+            }
+        }))
+}
+
 fn drawer_header_badge(label: impl Into<SharedString>, color: Hsla, background: Hsla) -> Div {
     div()
         .flex_shrink_0()
@@ -1814,19 +2188,20 @@ fn drawer_header_badge(label: impl Into<SharedString>, color: Hsla, background: 
 fn drawer_capsule(
     id: &'static str,
     label: &str,
-    color: Hsla,
     isolation: Option<AgentIsolationMode>,
     expanded: bool,
+    disabled: bool,
     t: RsshTokens,
     cx: &Context<AppView>,
 ) -> Button {
-    let (background, border) = if isolation == Some(AgentIsolationMode::Hybrid) {
+    let (color, background, border) = if isolation == Some(AgentIsolationMode::Hybrid) {
         (
+            t.status_connecting,
             t.status_connecting.opacity(0.12),
             t.status_connecting.opacity(0.30),
         )
     } else {
-        (t.bg_elevated, t.border_subtle)
+        (t.text_primary, t.bg_elevated, t.border_subtle)
     };
     let flexible = isolation.is_none();
     Button::new(id)
@@ -1840,6 +2215,8 @@ fn drawer_capsule(
         )
         .accessibility_label(label.to_owned())
         .aria_expanded(expanded)
+        .disabled(disabled)
+        .when(disabled, |button| button.opacity(0.5))
         .h(px(24.))
         .rounded(px(6.))
         .px(px(7.))
@@ -1866,6 +2243,7 @@ fn drawer_capsule(
                         .min_w_0()
                         .truncate()
                         .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(color)
                         .child(label.to_owned()),
                 )
@@ -1876,6 +2254,134 @@ fn drawer_capsule(
                         .flex_shrink_0(),
                 ),
         )
+}
+
+fn isolation_segment(
+    mode: AgentIsolationMode,
+    selected: bool,
+    light: bool,
+    t: RsshTokens,
+) -> Stateful<Div> {
+    let (background, border, shield) = match mode {
+        AgentIsolationMode::StrictRemote => (
+            if light { t.bg_elevated } else { t.bg_active },
+            t.border_subtle_solid,
+            t.accent_primary,
+        ),
+        AgentIsolationMode::Hybrid => (
+            t.status_connecting.opacity(0.14),
+            t.status_connecting.opacity(0.34),
+            t.status_connecting,
+        ),
+    };
+    let label = mode_label(mode);
+    div()
+        .id(("agent-mode-choice", mode as u64))
+        .role(Role::Tab)
+        .aria_label(label)
+        .aria_selected(selected)
+        .tab_index(0)
+        .h(px(28.))
+        .flex_1()
+        .rounded(px(6.))
+        .text_size(px(12.))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(5.))
+        .cursor_pointer()
+        .when(selected, |tab| {
+            tab.bg(background)
+                .border_1()
+                .border_color(border)
+                .text_color(t.text_primary)
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(
+                    drawer_shield()
+                        .with_size(px(12.))
+                        .text_color(shield)
+                        .flex_shrink_0(),
+                )
+        })
+        .when(!selected, |tab| {
+            tab.text_color(t.text_muted)
+                .font_weight(FontWeight::MEDIUM)
+                .hover(move |style| {
+                    style
+                        .bg(t.bg_hover.opacity(0.6))
+                        .text_color(t.text_secondary)
+                })
+        })
+        .child(label)
+}
+
+fn isolation_dot(color: Hsla) -> Div {
+    div().size(px(6.)).flex_shrink_0().rounded_full().bg(color)
+}
+
+fn adapter_can_run_local_tools(profile: &AgentProfile) -> bool {
+    profile.adapter_kind != AgentAdapterKind::ClaudeAgentAcp || !profile.disable_builtin_local_tools
+}
+
+fn strict_remote_options(profile: Option<&AgentProfile>, t: RsshTokens) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .gap(px(10.))
+        .child(
+            div()
+                .text_size(px(12.))
+                .text_color(t.text_secondary)
+                .line_height(relative(1.45))
+                .child(
+                    "Agent can only invoke approved SSH tools on the remote host. Local filesystem stays isolated.",
+                ),
+        )
+        .when(profile.is_some_and(adapter_can_run_local_tools), |body| {
+            body.child(
+                div()
+                    .bg(t.status_connecting.opacity(0.08))
+                    .border_1()
+                    .border_color(t.status_connecting.opacity(0.24))
+                    .rounded(px(7.))
+                    .px(px(9.))
+                    .py(px(7.))
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap(px(6.))
+                    .child(isolation_dot(t.status_connecting).mt(px(5.)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(11.5))
+                            .text_color(t.text_secondary)
+                            .child(gpui_kit::text!(
+                                id = "agent-strict-local-tools-warning",
+                                ADAPTER_LOCAL_TOOLS_WARNING
+                            )),
+                    ),
+            )
+        })
+}
+
+fn isolation_action(id: &'static str, label: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label)
+        .tab_index(0)
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .h(px(28.))
+        .rounded(px(6.))
+        .cursor_pointer()
+        .child(label)
 }
 
 fn drawer_shield() -> Icon {
@@ -1951,15 +2457,15 @@ fn picker_option(
         )
 }
 
-enum ModelPickerRow<'a> {
+pub(crate) enum ModelPickerRow<'a> {
     Group(usize, &'a str),
     Option(usize, &'a ModelOption),
 }
 
-fn model_picker_rows(models: &SessionModelCatalog) -> Vec<ModelPickerRow<'_>> {
+pub(crate) fn model_picker_rows(models: &[ModelOption]) -> Vec<ModelPickerRow<'_>> {
     let mut groups: Vec<(Option<&str>, Vec<ModelPickerRow<'_>>)> = Vec::new();
-    for (index, option) in models.options.iter().enumerate() {
-        let group = option.group.as_deref();
+    for (index, option) in models.iter().enumerate() {
+        let group = option.group.as_deref().filter(|group| !group.is_empty());
         let row = ModelPickerRow::Option(index, option);
         if let Some((_, rows)) = groups.iter_mut().find(|(label, _)| *label == group) {
             rows.push(row);
@@ -1993,6 +2499,18 @@ fn small_text(value: impl Into<SharedString>, color: Hsla) -> Div {
         .text_size(px(12.))
         .text_color(color)
         .child(value.into())
+}
+
+fn small_selectable_text(
+    id: impl Into<ElementId>,
+    value: impl Into<SharedString>,
+    document_order: u64,
+    color: Hsla,
+) -> Div {
+    div()
+        .text_size(px(12.))
+        .text_color(color)
+        .child(SelectableText::new(id, value).document_order(document_order))
 }
 
 fn scope_tag(label: impl Into<SharedString>, foreground: Hsla, background: Hsla) -> Div {

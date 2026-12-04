@@ -1357,19 +1357,27 @@ impl AppView {
             ("Obsidian Slate", ThemeChoice::ObsidianSlate),
             ("Porcelain Mist", ThemeChoice::PorcelainMist),
         ];
-        let theme_choice = settings_segment_track(t).children(themes.into_iter().enumerate().map(
-            |(index, (name, choice))| {
-                settings_segment(
-                    ("theme-choice", index),
-                    name,
-                    Submit::Theme(choice),
-                    self.settings.theme == choice,
-                    Some(RsshTokens::new(choice).bg_canvas),
-                    t,
-                    cx,
-                )
-            },
-        ));
+        let theme_choice = settings_segment_track(t)
+            .border_1()
+            .border_color(t.border_subtle)
+            .children(
+                themes
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (name, choice))| {
+                        let selected = self.settings.theme == choice;
+                        settings_segment(
+                            ("theme-choice", index),
+                            name,
+                            Submit::Theme(choice),
+                            selected,
+                            Some(RsshTokens::new(choice).bg_canvas),
+                            t,
+                            cx,
+                        )
+                        .when(selected, |segment| segment.shadow_xs())
+                    }),
+            );
         let path = self
             .settings
             .default_download_dir
@@ -1490,8 +1498,6 @@ fn settings_segment_track(t: RsshTokens) -> Div {
         .bg(t.bg_app)
         .p(px(3.0))
         .rounded(px(8.0))
-        .border_1()
-        .border_color(t.border_subtle)
 }
 
 fn settings_segment(
@@ -1525,10 +1531,7 @@ fn settings_segment(
         .border_1()
         .border_color(cx.theme().transparent)
         .when(selected, |segment| {
-            segment
-                .bg(selected_bg)
-                .border_color(t.border_subtle)
-                .shadow_xs()
+            segment.bg(selected_bg).border_color(t.border_subtle)
         })
         .font_weight(FontWeight::MEDIUM)
         .accessibility_label(label)
