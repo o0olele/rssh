@@ -24,6 +24,8 @@
 
 ### Changed
 
+- Agent 的文件读取、写入、目录列表和属性查询按 SSH 连接复用一个持久 SFTP 通道。空闲通道在 60 秒后自动回收，也会在最后一个终端及其他后台通道关闭后回收。
+- 每条 SSH 连接的后台 exec 与 SFTP 通道合计默认上限为 4。交互终端与 `Clone Session` 直接打开，后台请求排队计入原始超时。空闲的共享 SFTP 通道可为排队的 exec 让出名额。
 - 统一 Agent 抽屉顶部三个选择器的排版，重做 Strict Remote／Hybrid 隔离卡片。Agents 设置采用分组卡片、`2×2` Adapter 网格与按 Provider 分组的默认模型候选。ACP 握手完成后自动滚至诊断结果。
 - 精修会话标签右键菜单。Settings 采用固定顶栏与双栏 Agent Profile 编辑器，Agent 抽屉使用浮层选择器、分层消息时间线和一体化输入区。
 - DSH、Codex 和 Claude ACP 会复用本机 Agent 的凭证及配置，并继承代理和自定义 CA 环境。Codex 和 Claude 优先使用已安装的 ACP 适配器。
@@ -31,6 +33,8 @@
 
 ### Fixed
 
+- 共享 SFTP 通道遇到操作超时、取消、远端关闭或句柄关闭失败时会立即淘汰，下次调用按需重建。普通文件状态错误可以继续复用当前通道。
+- SSH 断线提示和后台工具错误统一保留远端 `SSH_MSG_DISCONNECT` 的原因码与说明。TCP 连接启用 `TCP_NODELAY`，并随 SSH 保活配置启用 TCP Keepalive，探测间隔为 10 秒。
 - 阻止默认模型列表和握手 stderr 的滚轮事件传到外层表单。时间线聚焦时由时间线处理复制快捷键，暂存命令复制保留命令原文。打开隔离浮层时隐藏头部重复警示。
 - 会话标签右键菜单优先消费 `Esc`，保留终端搜索、文件传输和 Agent 轮次。切换或编辑 Agent Profile 会清理旧草稿的 ACP 握手诊断。
 - 修复 Windows 终端复制与粘贴。`Ctrl+Shift+C/V` 按终端焦点处理，空白选区保留现有剪贴板内容。支持 `Ctrl+Insert` 复制、`Shift+Insert` 粘贴，以及非远端鼠标报告模式下右键复制并清除选区或粘贴。

@@ -6,7 +6,7 @@ use russh::{Channel, ChannelMsg, ChannelReadHalf, ChannelWriteHalf, Sig, client}
 use tokio::sync::{oneshot, watch};
 use tokio::time::{Instant, sleep_until, timeout};
 
-use super::transport::{TRANSPORT_CLOSED, wait_for_disconnect};
+use super::transport::{TRANSPORT_CLOSED, resolve_transport_error, wait_for_disconnect};
 use super::{SHUTDOWN_TIMEOUT, SshError};
 
 const DEFAULT_OUTPUT_LIMIT: usize = 256 * 1024;
@@ -339,6 +339,7 @@ pub(super) async fn serve_exec(
         let cancel_pending_exec =
             request_sent && matches!(start, None | Some(Err(SshError::Timeout { .. })));
         if let Some(Err(error)) = start {
+            let error = resolve_transport_error(error, &mut disconnected).await;
             let _ = ready.send(Err(error));
         }
         drop(reader);
@@ -383,6 +384,10 @@ pub(super) async fn serve_exec(
         if let Err(error) = canceled {
             termination = Err(error);
         }
+    }
+
+    if let Err(error) = termination {
+        termination = Err(resolve_transport_error(error, &mut disconnected).await);
     }
 
     // Dropping the inbox before sending close unblocks russh even if the remote

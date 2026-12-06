@@ -10,9 +10,10 @@ use super::*;
 pub(super) const NOTES: &str = "first\n你好\nthird\nlast";
 pub(super) const MODIFIED_AT: u32 = 1_700_000_000;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) enum SftpBehavior {
     Enabled,
+    EnabledWithControl(Sender<server::Handle>),
     Reject,
     FloodDuringHandshake,
 }
@@ -87,9 +88,12 @@ pub(super) async fn subsystem_request(
     if name != "sftp" {
         return session.channel_failure(id);
     }
-    match probe.sftp {
-        Some(SftpBehavior::Enabled) => {
+    match &probe.sftp {
+        Some(SftpBehavior::Enabled | SftpBehavior::EnabledWithControl(_)) => {
             session.channel_success(id)?;
+            if let Some(SftpBehavior::EnabledWithControl(handles)) = &probe.sftp {
+                handles.try_send(session.handle()).unwrap();
+            }
             russh_sftp::server::run(channel.into_stream(), TestFs::new(probe)).await;
         }
         Some(SftpBehavior::FloodDuringHandshake) => {
@@ -212,6 +216,12 @@ impl russh_sftp::server::Handler for TestFs {
     ) -> Result<Handle, Self::Error> {
         let name = as_path(path.as_ref())?;
         self.require_dir(parent(name))?;
+        if matches!(name, "/close-denied.txt" | "/read-and-close-denied.txt") {
+            return Ok(Handle {
+                id,
+                handle: path.into(),
+            });
+        }
         if flags.contains(OpenFlags::CREATE) {
             self.entries
                 .entry(name.to_owned())
@@ -230,7 +240,11 @@ impl russh_sftp::server::Handler for TestFs {
     }
 
     async fn close(&mut self, id: u32, handle: SftpHandle) -> Result<Status, Self::Error> {
-        self.dir_offsets.remove(as_path(handle.as_bytes())?);
+        let path = as_path(handle.as_bytes())?;
+        if matches!(path, "/close-denied.txt" | "/read-and-close-denied.txt") {
+            return Err(StatusCode::PermissionDenied);
+        }
+        self.dir_offsets.remove(path);
         Ok(ok(id))
     }
 
@@ -241,7 +255,11 @@ impl russh_sftp::server::Handler for TestFs {
         offset: u64,
         len: u32,
     ) -> Result<Data, Self::Error> {
-        let path = as_path(handle.as_bytes())?;
+        let path = match as_path(handle.as_bytes())? {
+            "/close-denied.txt" => "/notes.txt",
+            "/read-and-close-denied.txt" => return Err(StatusCode::NoSuchFile),
+            path => path,
+        };
         let Some(Entry::File(data)) = self.entries.get(path) else {
             return Err(StatusCode::NoSuchFile);
         };

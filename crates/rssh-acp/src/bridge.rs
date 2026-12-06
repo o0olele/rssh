@@ -103,8 +103,10 @@ impl Bridge {
         let result = self
             .policy
             .run(turn, async {
-                let fs = self.transport.open_sftp().await?;
-                Ok(fs.read_text_file(path, line, limit, bytes).await?)
+                Ok(self
+                    .transport
+                    .sftp_read_text_file(path, line, limit, bytes)
+                    .await?)
             })
             .await;
         self.complete(turn, result)
@@ -143,9 +145,9 @@ impl Bridge {
         let result = self
             .policy
             .run(turn, async {
-                let fs = self.transport.open_sftp().await?;
-                Ok(fs
-                    .write_text_file(path, content, create_parent_dirs)
+                Ok(self
+                    .transport
+                    .sftp_write_text_file(path, content, create_parent_dirs)
                     .await?)
             })
             .await;

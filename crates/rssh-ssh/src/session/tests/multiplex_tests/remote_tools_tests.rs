@@ -5,7 +5,7 @@ use crate::{ExecOptions, ExecTermination, RemoteFileKind, SshError};
 use super::remote_tools::{MODIFIED_AT, NOTES, SftpBehavior};
 use super::*;
 
-async fn loopback(sftp: SftpBehavior) -> Loopback {
+pub(super) async fn loopback(sftp: SftpBehavior) -> Loopback {
     Loopback::start_with_sftp(TestAuth::Direct, AdditionalChannels::Accept, Some(sftp)).await
 }
 
@@ -15,7 +15,7 @@ async fn tool_channel(server: &Loopback) -> ChannelId {
     channel
 }
 
-async fn exec_requested(server: &Loopback, command: &'static str) -> ChannelId {
+pub(super) async fn exec_requested(server: &Loopback, command: &'static str) -> ChannelId {
     let channel = tool_channel(server).await;
     let event = server.next().await;
     assert!(
@@ -26,7 +26,7 @@ async fn exec_requested(server: &Loopback, command: &'static str) -> ChannelId {
     channel
 }
 
-async fn sftp_requested(server: &Loopback) -> ChannelId {
+pub(super) async fn sftp_requested(server: &Loopback) -> ChannelId {
     let channel = tool_channel(server).await;
     let event = server.next().await;
     assert!(
@@ -37,7 +37,7 @@ async fn sftp_requested(server: &Loopback) -> ChannelId {
     channel
 }
 
-async fn closed_with_eof(server: &Loopback, channel: ChannelId) {
+pub(super) async fn closed_with_eof(server: &Loopback, channel: ChannelId) {
     let event = server.next().await;
     assert!(
         matches!(event, ServerEvent::ChannelClosed { channel: id, received_eof: true }
@@ -46,7 +46,7 @@ async fn closed_with_eof(server: &Loopback, channel: ChannelId) {
     );
 }
 
-async fn close_shell(server: &Loopback, shell: &SshSessionHandle, channel: ChannelId) {
+pub(super) async fn close_shell(server: &Loopback, shell: &SshSessionHandle, channel: ChannelId) {
     send(shell, SshCommand::Disconnect).await;
     expect_disconnected(shell).await;
     server.channel_closed(channel).await;

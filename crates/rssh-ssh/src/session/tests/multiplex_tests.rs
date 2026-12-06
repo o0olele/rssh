@@ -1,9 +1,11 @@
 use async_channel::TryRecvError;
 use tokio::time::{sleep, timeout};
 
+use super::super::transport::TransportOptions;
 use super::*;
 
 mod remote_tools_tests;
+mod transport_stability_tests;
 
 const CLONE_TERM: &str = "vt100";
 const CLONE_SIZE: (u32, u32) = (96, 36);
@@ -54,9 +56,26 @@ impl Loopback {
         ChannelId,
         std::net::TcpStream,
     ) {
-        let session = self
-            .server
-            .connect(ResolvedAuth::Password("test password".into()));
+        self.connect_with_options(TransportOptions::default()).await
+    }
+
+    async fn connect_with_options(
+        &self,
+        options: TransportOptions,
+    ) -> (
+        SshSessionHandle,
+        SshTransport,
+        ChannelId,
+        std::net::TcpStream,
+    ) {
+        let mut config = SshConnectConfig::new(
+            LOOPBACK,
+            self.server.port,
+            "tester",
+            ResolvedAuth::Password("test password".into()),
+        );
+        config.known_hosts_path = Some(self.server.known_hosts_path.clone());
+        let session = spawn_ssh_session_with_options(&Handle::current(), config, options);
         let ServerEvent::Accepted(stream) = self.next().await else {
             panic!("expected a loopback TCP accept");
         };

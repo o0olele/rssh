@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | ZMODEM-01 | 远端接收端的 `ZRINIT` 未声明 `CANFC32` 时，`zmodem2 0.7.3` 的发送端缺少 CRC16 回退。 | RSSH 在发送文件前停止上传并显示明确错误。下载支持 CRC16。使用发布版 `lrzsz 0.12.21rc` 的双向批量传输已在回环测试通过。 |
 | SSH-03 | `russh 0.65.4` 等待 `keyboard-interactive` 答复时暂停读取连接。远端在弹窗打开期间断线，RSSH 可能仍显示提示。 | 用户仍可按 `Esc` 取消。提交答复后，连接会继续处理远端断线。 |
-| SSH-05 | `russh 0.65.4` 在共享连接的事件循环中等待单通道接收，应用层无法单独暂停该通道的 SSH 接收窗口。 | RSSH 为每条通道缓冲输出。若窗格持续积压直到其缓冲区用尽，RSSH 关闭该通道并显示原因。共享连接上的其他通道继续运行。 |
+| SSH-05 | `russh 0.65.4` 在共享连接的事件循环中等待单通道接收，应用层无法单独暂停该通道的 SSH 接收窗口。客户端先关闭通道时，库仍可能残留本地 `ChannelRef`。 | RSSH 为每条通道缓冲输出。窗格缓冲区积压到上限时，RSSH 关闭该通道并显示原因，其他通道继续运行。P0 的 Agent 文件操作在每条连接上复用单个持久 SFTP 通道，默认空闲 60 秒后回收。每条连接的后台通道默认并发上限为 4。RSSH 保留远端 `SSH_MSG_DISCONNECT` 的原因码和消息，并按 Profile 配置 TCP Keepalive。 |
 | ACP-01 | 部分本机 ACP 适配器可直接调用内置本机工具，操作可能绕过 RSSH 的 `session/request_permission` 审批。 | RSSH 的审批策略覆盖远端桥接调用和适配器提交的权限请求。严格远端模式在适配器支持且 Profile 启用该选项时请求禁用内置本机工具。Agent 抽屉会提示此边界。 [本机 ACP Agent 协作计划](plans/2026-12-03-local-acp-agent-collaboration.md) |
 
 ## Pre-Verified Environment & Dependency Constraints

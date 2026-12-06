@@ -1,14 +1,14 @@
 use std::fmt;
 use std::net::Shutdown;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use async_channel::{Receiver, Sender};
 use bytes::Bytes;
 use russh::MethodKind;
-use russh::client::{self, AuthResult, KeyboardInteractiveAuthResponse};
+use russh::client::{self, AuthResult, DisconnectReason, KeyboardInteractiveAuthResponse};
 use russh::keys::{
     self, HashAlg, PrivateKeyWithHashAlg, PublicKeyBase64 as _, PublicKeyOrCertificate,
 };
@@ -17,7 +17,7 @@ use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 
 use super::known_hosts::{HostKeyInfo, HostKeyVerification, KnownHostsStore};
-use transport::{OpenChannel, Pty, new_channel, run_transport};
+use transport::{OpenChannel, Pty, TRANSPORT_CLOSED, TransportOptions, new_channel, run_transport};
 
 mod error;
 mod exec;
@@ -119,7 +119,7 @@ pub struct SshConnectConfig {
     pub cols: u32,
     pub rows: u32,
     pub term: String,
-    /// A value of zero disables SSH keepalives.
+    /// A value of zero disables SSH and TCP keepalives.
     pub keepalive_interval_secs: u64,
     pub known_hosts_path: Option<PathBuf>,
 }
@@ -184,6 +184,14 @@ impl SshClient {
 }
 
 pub fn spawn_ssh_session(rt: &Handle, config: SshConnectConfig) -> SshSessionHandle {
+    spawn_ssh_session_with_options(rt, config, TransportOptions::default())
+}
+
+fn spawn_ssh_session_with_options(
+    rt: &Handle,
+    config: SshConnectConfig,
+    options: TransportOptions,
+) -> SshSessionHandle {
     let (channel, mut io) = new_channel(rt);
     rt.spawn(async move {
         let pty = Pty {
@@ -193,18 +201,33 @@ pub fn spawn_ssh_session(rt: &Handle, config: SshConnectConfig) -> SshSessionHan
         };
         let (verification_lifetime, verification_canceled) = oneshot::channel();
         let (connection_lifetime, connection_ended) = oneshot::channel();
+        let transport_id = TransportId::next();
+        let disconnect_reason = Arc::new(OnceLock::new());
+        let diagnostics = DisconnectDiagnostics {
+            transport_id,
+            reason: disconnect_reason.clone(),
+        };
         let result = tokio::select! {
             biased;
             reason = io.commands.wait_for_cancel(&io.events) => {
                 io.finish(Ok(reason.into()));
                 return;
             }
-            result = authenticate_transport(config, &io.events, verification_canceled, connection_lifetime) => result,
+            result = authenticate_transport(config, &io.events, verification_canceled, connection_lifetime, diagnostics) => result,
         };
         drop(verification_lifetime);
         match result {
             Ok((client, guard)) => {
-                run_transport(client, guard, connection_ended, OpenChannel { pty, io }).await;
+                run_transport(
+                    client,
+                    guard,
+                    connection_ended,
+                    OpenChannel { pty, io },
+                    transport_id,
+                    disconnect_reason,
+                    options,
+                )
+                .await;
             }
             Err(error) => io.finish(Err(error.into())),
         }
@@ -218,7 +241,20 @@ struct SessionHandler {
     known_hosts: Arc<KnownHostsStore>,
     events: Option<Sender<SshEvent>>,
     verification_canceled: Option<oneshot::Receiver<()>>,
+    diagnostics: DisconnectDiagnostics,
     _connection_lifetime: oneshot::Sender<()>,
+}
+
+struct DisconnectDiagnostics {
+    transport_id: TransportId,
+    reason: Arc<OnceLock<String>>,
+}
+
+impl DisconnectDiagnostics {
+    fn record(&self, reason: String) {
+        tracing::warn!(transport_id = ?self.transport_id, %reason, "SSH transport disconnected");
+        let _ = self.reason.set(reason);
+    }
 }
 
 // russh owns the stream in a background task. Retain the socket so cancellation
@@ -250,6 +286,25 @@ impl TransportGuard {
 
 impl client::Handler for SessionHandler {
     type Error = anyhow::Error;
+
+    async fn disconnected(&mut self, reason: DisconnectReason<Self::Error>) -> Result<()> {
+        match reason {
+            DisconnectReason::ReceivedDisconnect(info) => {
+                let mut reason = format!("SSH server disconnected ({:?})", info.reason_code);
+                if !info.message.is_empty() {
+                    reason.push_str(": ");
+                    reason.push_str(&info.message);
+                }
+                self.diagnostics.record(reason);
+                Ok(())
+            }
+            DisconnectReason::Error(error) => {
+                self.diagnostics
+                    .record(format!("{TRANSPORT_CLOSED}: {error:#}"));
+                Err(error)
+            }
+        }
+    }
 
     async fn check_server_key(&mut self, key: &PublicKeyOrCertificate) -> Result<bool> {
         let mut canceled = self
@@ -370,6 +425,7 @@ async fn authenticate_transport(
     events: &Sender<SshEvent>,
     verification_canceled: oneshot::Receiver<()>,
     connection_lifetime: oneshot::Sender<()>,
+    diagnostics: DisconnectDiagnostics,
 ) -> Result<(client::Handle<SessionHandler>, TransportGuard)> {
     emit_phase(events, ConnectionPhase::ConnectingTcp).await?;
     let known_hosts = Arc::new(match config.known_hosts_path {
@@ -385,6 +441,39 @@ async fn authenticate_transport(
     let stream = TcpStream::connect((config.host.as_str(), config.port))
         .await
         .with_context(|| format!("Could not connect to {}:{}", config.host, config.port))?;
+    let transport_id = diagnostics.transport_id;
+    if let Err(error) = stream.set_nodelay(true) {
+        tracing::warn!(?transport_id, %error, "Could not set TCP_NODELAY on SSH socket");
+    }
+    let keepalive_interval = (config.keepalive_interval_secs > 0)
+        .then(|| Duration::from_secs(config.keepalive_interval_secs));
+    if let Some(interval) = keepalive_interval {
+        let keepalive = socket2::TcpKeepalive::new().with_time(interval);
+        // socket2 has no TCP_KEEPINTVL configuration on platforms such as OpenBSD.
+        #[cfg(any(
+            target_os = "android",
+            target_os = "dragonfly",
+            target_os = "emscripten",
+            target_os = "freebsd",
+            target_os = "fuchsia",
+            target_os = "illumos",
+            target_os = "ios",
+            target_os = "visionos",
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "netbsd",
+            target_os = "tvos",
+            target_os = "watchos",
+            target_os = "windows",
+            target_os = "cygwin",
+            target_os = "nuttx",
+            all(target_os = "wasi", not(target_env = "p1")),
+        ))]
+        let keepalive = keepalive.with_interval(Duration::from_secs(10));
+        if let Err(error) = socket2::SockRef::from(&stream).set_tcp_keepalive(&keepalive) {
+            tracing::warn!(?transport_id, %error, "Could not set TCP keepalive on SSH socket");
+        }
+    }
     let stream = stream
         .into_std()
         .context("Could not access SSH TCP socket")?;
@@ -401,11 +490,11 @@ async fn authenticate_transport(
         known_hosts,
         events: Some(events.clone()),
         verification_canceled: Some(verification_canceled),
+        diagnostics,
         _connection_lifetime: connection_lifetime,
     };
     let mut ssh_config = client::Config {
-        keepalive_interval: (config.keepalive_interval_secs != 0)
-            .then(|| Duration::from_secs(config.keepalive_interval_secs)),
+        keepalive_interval,
         ..Default::default()
     };
     prioritize_known_host_keys(&mut ssh_config.preferred, &known_algorithms);
