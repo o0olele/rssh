@@ -7,6 +7,8 @@ pub enum SshError {
     TransportClosed(String),
     #[error("SSH server refused the session channel ({0:?})")]
     OpenRejected(russh::ChannelOpenFailure),
+    #[error("SSH channel open cleanup is full")]
+    OpenCleanupSaturated,
     #[error("SSH channel closed during {operation}")]
     ChannelClosed { operation: &'static str },
     #[error("SSH channel I/O failed during {operation}: {source}")]

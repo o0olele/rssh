@@ -188,6 +188,8 @@ pub enum AcpError {
     HybridDirectoryRequired,
     #[error("The ACP session or prompt is no longer active")]
     Inactive,
+    #[error("SSH transport closed")]
+    TransportClosed,
     #[error("The ACP session is busy or not ready")]
     NotReady,
     #[error("This approval request has expired")]

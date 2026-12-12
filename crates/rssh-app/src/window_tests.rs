@@ -143,10 +143,12 @@ pub(crate) fn attach_terminal(
         let id = PaneId(generation);
         let view =
             cx.new(|cx| TerminalPane::new(session.terminal.lock().clone(), session.input(), cx));
+        let instance = app.next_instance("Test session");
         app.panes.insert(
             id,
             AppPane {
                 profile: SessionProfile::new("Test session", "localhost", "user"),
+                instance,
                 auth: AuthMaterial::KeyboardInteractive,
                 generation,
                 session,

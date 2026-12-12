@@ -2,6 +2,7 @@
 
 mod agent;
 mod credentials;
+pub mod diagnostics;
 mod model;
 mod openssh;
 mod quick_connect;
@@ -14,7 +15,7 @@ pub use credentials::{
 pub use model::{AppSettings, AuthConfig, SessionProfile, ThemeChoice};
 pub use openssh::{ImportDiagnostic, ImportReport, OpenSshImporter};
 pub use quick_connect::{QuickConnectTarget, parse_quick_connect};
-pub use store::{ConfigStore, DEFAULT_RECENT_SESSIONS_LIMIT};
+pub use store::{ConfigStore, DEFAULT_RECENT_SESSIONS_LIMIT, diagnostic_log_directory};
 
 use std::{io, path::PathBuf};
 

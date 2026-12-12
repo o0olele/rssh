@@ -1,12 +1,16 @@
 use std::fmt;
 use std::net::Shutdown;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use async_channel::{Receiver, Sender};
 use bytes::Bytes;
+use rssh_config::diagnostics::{
+    AlgorithmName, ChannelEvent, IoErrorKind, KeepaliveConfig, NegotiatedAlgorithms,
+    PeerIdentification, TcpKeepalive,
+};
 use russh::MethodKind;
 use russh::client::{self, AuthResult, DisconnectReason, KeyboardInteractiveAuthResponse};
 use russh::keys::{
@@ -17,13 +21,20 @@ use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 
 use super::known_hosts::{HostKeyInfo, HostKeyVerification, KnownHostsStore};
+use diagnostics::TransportTimeline;
+use observed_tcp::{ObservedTcpStream, TcpObservation};
 use transport::{OpenChannel, Pty, TRANSPORT_CLOSED, TransportOptions, new_channel, run_transport};
 
+mod diagnostics;
 mod error;
 mod exec;
+mod observed_tcp;
 mod sftp;
 mod transport;
 
+pub use diagnostics::{
+    DisconnectClass, DisconnectError, DisconnectSource, DisconnectSummary, TransportDiagnostics,
+};
 pub use error::SshError;
 pub use exec::{
     ExecChannel, ExecExitSignal, ExecOptions, ExecOutput, ExecResult, ExecTerminalOutput,
@@ -202,18 +213,15 @@ fn spawn_ssh_session_with_options(
         let (verification_lifetime, verification_canceled) = oneshot::channel();
         let (connection_lifetime, connection_ended) = oneshot::channel();
         let transport_id = TransportId::next();
-        let disconnect_reason = Arc::new(OnceLock::new());
-        let diagnostics = DisconnectDiagnostics {
-            transport_id,
-            reason: disconnect_reason.clone(),
-        };
+        let diagnostics = Arc::new(TransportTimeline::new(transport_id));
         let result = tokio::select! {
             biased;
             reason = io.commands.wait_for_cancel(&io.events) => {
+                diagnostics.finish_setup(None);
                 io.finish(Ok(reason.into()));
                 return;
             }
-            result = authenticate_transport(config, &io.events, verification_canceled, connection_lifetime, diagnostics) => result,
+            result = authenticate_transport(config, &io.events, verification_canceled, connection_lifetime, transport_id, diagnostics.clone()) => result,
         };
         drop(verification_lifetime);
         match result {
@@ -224,12 +232,15 @@ fn spawn_ssh_session_with_options(
                     connection_ended,
                     OpenChannel { pty, io },
                     transport_id,
-                    disconnect_reason,
+                    diagnostics,
                     options,
                 )
                 .await;
             }
-            Err(error) => io.finish(Err(error.into())),
+            Err(error) => {
+                diagnostics.finish_setup(Some(&error));
+                io.finish(Err(error.into()));
+            }
         }
     });
     channel
@@ -241,20 +252,8 @@ struct SessionHandler {
     known_hosts: Arc<KnownHostsStore>,
     events: Option<Sender<SshEvent>>,
     verification_canceled: Option<oneshot::Receiver<()>>,
-    diagnostics: DisconnectDiagnostics,
+    diagnostics: Arc<TransportTimeline>,
     _connection_lifetime: oneshot::Sender<()>,
-}
-
-struct DisconnectDiagnostics {
-    transport_id: TransportId,
-    reason: Arc<OnceLock<String>>,
-}
-
-impl DisconnectDiagnostics {
-    fn record(&self, reason: String) {
-        tracing::warn!(transport_id = ?self.transport_id, %reason, "SSH transport disconnected");
-        let _ = self.reason.set(reason);
-    }
 }
 
 // russh owns the stream in a background task. Retain the socket so cancellation
@@ -295,18 +294,93 @@ impl client::Handler for SessionHandler {
                     reason.push_str(": ");
                     reason.push_str(&info.message);
                 }
-                self.diagnostics.record(reason);
+                self.diagnostics
+                    .remote_disconnect(info.reason_code as u32, reason);
                 Ok(())
             }
             DisconnectReason::Error(error) => {
                 self.diagnostics
-                    .record(format!("{TRANSPORT_CLOSED}: {error:#}"));
+                    .handler_error(&error, format!("{TRANSPORT_CLOSED}: {error:#}"));
                 Err(error)
             }
         }
     }
 
+    async fn kex_done(
+        &mut self,
+        _shared_secret: Option<&[u8]>,
+        names: &russh::Names,
+        session: &mut client::Session,
+    ) -> Result<()> {
+        self.diagnostics.kex_done(
+            PeerIdentification::from_ssh_banner(session.remote_sshid()),
+            NegotiatedAlgorithms {
+                kex: AlgorithmName::from_ssh_name(names.kex.as_ref()),
+                host_key: AlgorithmName::from_ssh_name(names.key.as_str()),
+                cipher: AlgorithmName::from_ssh_name(names.cipher.as_ref()),
+                client_mac: AlgorithmName::from_ssh_name(names.client_mac.as_ref()),
+                server_mac: AlgorithmName::from_ssh_name(names.server_mac.as_ref()),
+                client_compression: compression_algorithm(&names.client_compression),
+                server_compression: compression_algorithm(&names.server_compression),
+                strict_kex: names.strict_kex(),
+            },
+        );
+        Ok(())
+    }
+
+    async fn channel_eof(
+        &mut self,
+        channel: russh::ChannelId,
+        _session: &mut client::Session,
+    ) -> Result<()> {
+        self.diagnostics
+            .channel(None, Some(channel), ChannelEvent::RemoteEof);
+        Ok(())
+    }
+
+    async fn channel_open_confirmation(
+        &mut self,
+        channel: russh::ChannelId,
+        _max_packet_size: u32,
+        _window_size: u32,
+        _session: &mut client::Session,
+    ) -> Result<()> {
+        self.diagnostics
+            .channel(None, Some(channel), ChannelEvent::OpenConfirmed);
+        Ok(())
+    }
+
+    async fn channel_close(
+        &mut self,
+        channel: russh::ChannelId,
+        _session: &mut client::Session,
+    ) -> Result<()> {
+        self.diagnostics
+            .channel(None, Some(channel), ChannelEvent::RemoteClose);
+        Ok(())
+    }
+
+    async fn channel_open_failure(
+        &mut self,
+        channel: russh::ChannelId,
+        reason: russh::ChannelOpenFailure,
+        _description: &str,
+        _language: &str,
+        _session: &mut client::Session,
+    ) -> Result<()> {
+        self.diagnostics.channel_rejected(channel, &reason);
+        Ok(())
+    }
+
     async fn check_server_key(&mut self, key: &PublicKeyOrCertificate) -> Result<bool> {
+        let (algorithm, certificate) = match key {
+            PublicKeyOrCertificate::PublicKey { key, .. } => (key.algorithm(), false),
+            PublicKeyOrCertificate::Certificate(certificate) => (certificate.algorithm(), true),
+        };
+        self.diagnostics.host_key(
+            AlgorithmName::from_ssh_name(algorithm.as_str()),
+            certificate,
+        );
         let mut canceled = self
             .verification_canceled
             .take()
@@ -318,6 +392,17 @@ impl client::Handler for SessionHandler {
             result = self.verify_host_key(key, &events) => result,
         }
     }
+}
+
+fn compression_algorithm(compression: &russh::compression::Compression) -> Option<AlgorithmName> {
+    let name = if matches!(compression, russh::compression::Compression::None) {
+        "none"
+    } else if compression.is_deferred() {
+        "zlib@openssh.com"
+    } else {
+        "zlib"
+    };
+    AlgorithmName::from_ssh_name(name)
 }
 
 impl SessionHandler {
@@ -425,7 +510,8 @@ async fn authenticate_transport(
     events: &Sender<SshEvent>,
     verification_canceled: oneshot::Receiver<()>,
     connection_lifetime: oneshot::Sender<()>,
-    diagnostics: DisconnectDiagnostics,
+    transport_id: TransportId,
+    diagnostics: Arc<TransportTimeline>,
 ) -> Result<(client::Handle<SessionHandler>, TransportGuard)> {
     emit_phase(events, ConnectionPhase::ConnectingTcp).await?;
     let known_hosts = Arc::new(match config.known_hosts_path {
@@ -441,13 +527,13 @@ async fn authenticate_transport(
     let stream = TcpStream::connect((config.host.as_str(), config.port))
         .await
         .with_context(|| format!("Could not connect to {}:{}", config.host, config.port))?;
-    let transport_id = diagnostics.transport_id;
+    let observation = Arc::new(TcpObservation::new());
     if let Err(error) = stream.set_nodelay(true) {
         tracing::warn!(?transport_id, %error, "Could not set TCP_NODELAY on SSH socket");
     }
     let keepalive_interval = (config.keepalive_interval_secs > 0)
         .then(|| Duration::from_secs(config.keepalive_interval_secs));
-    if let Some(interval) = keepalive_interval {
+    let tcp_keepalive = if let Some(interval) = keepalive_interval {
         let keepalive = socket2::TcpKeepalive::new().with_time(interval);
         // socket2 has no TCP_KEEPINTVL configuration on platforms such as OpenBSD.
         #[cfg(any(
@@ -472,8 +558,25 @@ async fn authenticate_transport(
         let keepalive = keepalive.with_interval(Duration::from_secs(10));
         if let Err(error) = socket2::SockRef::from(&stream).set_tcp_keepalive(&keepalive) {
             tracing::warn!(?transport_id, %error, "Could not set TCP keepalive on SSH socket");
+            TcpKeepalive::Failed(IoErrorKind(error.kind()))
+        } else {
+            TcpKeepalive::Enabled
         }
-    }
+    } else {
+        TcpKeepalive::Disabled
+    };
+    let mut ssh_config = client::Config {
+        keepalive_interval,
+        ..Default::default()
+    };
+    diagnostics.tcp_connected(
+        observation.clone(),
+        KeepaliveConfig {
+            ssh_interval_secs: config.keepalive_interval_secs,
+            ssh_max_misses: ssh_config.keepalive_max,
+            tcp: tcp_keepalive,
+        },
+    );
     let stream = stream
         .into_std()
         .context("Could not access SSH TCP socket")?;
@@ -493,11 +596,8 @@ async fn authenticate_transport(
         diagnostics,
         _connection_lifetime: connection_lifetime,
     };
-    let mut ssh_config = client::Config {
-        keepalive_interval,
-        ..Default::default()
-    };
     prioritize_known_host_keys(&mut ssh_config.preferred, &known_algorithms);
+    let stream = ObservedTcpStream::new(stream, observation);
     let mut client = client::connect_stream(Arc::new(ssh_config), stream, handler)
         .await
         .context("SSH handshake failed")?;

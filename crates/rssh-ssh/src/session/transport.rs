@@ -1,20 +1,26 @@
 use std::collections::VecDeque;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use async_channel::{Receiver, Sender};
+use futures_util::FutureExt as _;
 use futures_util::stream::{FuturesUnordered, StreamExt as _};
-use russh::{Channel, ChannelMsg, ChannelReadHalf, ChannelWriteHalf, Disconnect, client};
+use rssh_config::diagnostics::{ChannelCounts, ChannelEvent, ChannelKind};
+use russh::{
+    Channel, ChannelId, ChannelMsg, ChannelReadHalf, ChannelWriteHalf, Disconnect, client,
+};
 use tokio::runtime::Handle;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot, watch};
-use tokio::time::{Instant, sleep_until};
+use tokio::time::{Instant, sleep, sleep_until, timeout};
 
 use super::{
     COMMAND_CAPACITY, ConnectionPhase, EVENT_CAPACITY, ExecChannel, ExecOptions, ExecResult,
     RemoteFs, SHUTDOWN_TIMEOUT, SessionHandler, SshChannel, SshCommand, SshError, SshEvent,
     TransportGuard,
+    diagnostics::{TransportDiagnostics, TransportTimeline},
     exec::serve_exec,
     sftp::{DEFAULT_SFTP_IDLE_TIMEOUT, OPERATION_TIMEOUT, SharedSftp, serve_sftp},
 };
@@ -25,12 +31,21 @@ const OUTPUT_BACKLOG: usize = 2048;
 pub(super) const TRANSPORT_CLOSED: &str = "SSH transport closed";
 const SFTP_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_MAX_BACKGROUND_CHANNELS: usize = 4;
+pub(super) const MAX_PENDING_PTY_OPENS: usize = 4;
+const OPEN_CANCEL_GRACE: Duration = Duration::from_secs(5);
+const LATE_CLOSE_RETRY_DELAY: Duration = Duration::from_millis(250);
+const CHANNEL_EOF_TIMEOUT: Duration = Duration::from_millis(500);
+const CHANNEL_CLOSE_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// Identifier for one authenticated SSH connection in this process.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct TransportId(u64);
 
 impl TransportId {
+    pub fn get(self) -> u64 {
+        self.0
+    }
+
     pub(super) fn next() -> Self {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         Self(NEXT_ID.fetch_add(1, Ordering::Relaxed))
@@ -57,17 +72,25 @@ impl Default for TransportOptions {
 #[derive(Clone, Debug)]
 pub struct SshTransport {
     id: TransportId,
-    requests: Sender<OpenRequest>,
+    pty_requests: Sender<OpenRequest>,
+    background_requests: Sender<OpenRequest>,
     state: Arc<Mutex<TransportState>>,
     disconnected: watch::Receiver<Option<String>>,
     background_slots: Arc<Semaphore>,
+    cleanup_counts: watch::Receiver<CleanupCounts>,
+    background_limit: usize,
     admission_finished: Arc<Notify>,
+    pub(super) diagnostics: Arc<TransportTimeline>,
     pub(super) shared_sftp: Arc<SharedSftp>,
 }
 
 impl SshTransport {
     pub fn id(&self) -> TransportId {
         self.id
+    }
+
+    pub fn diagnostics(&self) -> TransportDiagnostics {
+        TransportDiagnostics::new(self.diagnostics.clone())
     }
 
     /// Returns the number of connected PTY shells for terminal-pane accounting.
@@ -99,7 +122,9 @@ impl SshTransport {
         options: ExecOptions,
     ) -> Result<ExecChannel, SshError> {
         let deadline = open_deadline(options.timeout)?;
-        let (permit, admission) = self.acquire_background(deadline, "exec", true).await?;
+        let (permit, admission) = self
+            .acquire_background(deadline, "exec", ChannelKind::Exec, true)
+            .await?;
         let (ready, response) = oneshot::channel();
         self.enqueue_open(OpenRequest::Exec {
             command: command.into().into_bytes(),
@@ -145,7 +170,14 @@ impl SshTransport {
         instance_id: Option<u64>,
     ) -> Result<RemoteFs, SshError> {
         let deadline = open_deadline(timeout)?;
-        let (permit, admission) = self.acquire_background(deadline, "SFTP", false).await?;
+        let kind = if instance_id.is_some() {
+            ChannelKind::SharedSftp
+        } else {
+            ChannelKind::Sftp
+        };
+        let (permit, admission) = self
+            .acquire_background(deadline, "SFTP", kind, instance_id.is_none())
+            .await?;
         let (ready, response) = oneshot::channel();
         self.enqueue_open(OpenRequest::Sftp {
             deadline,
@@ -161,9 +193,10 @@ impl SshTransport {
         &self,
         deadline: Instant,
         operation: &'static str,
+        kind: ChannelKind,
         yield_cached_sftp: bool,
     ) -> Result<(BackgroundPermit, BackgroundAdmission<'_>), SshError> {
-        let admission = self.begin_background_admission()?;
+        let admission = self.begin_background_admission(kind)?;
         if Instant::now() >= deadline {
             return Err(SshError::Timeout { operation });
         }
@@ -177,6 +210,14 @@ impl SshTransport {
             self.shared_sftp.evict_if_idle();
         }
         let mut disconnected = self.disconnected.clone();
+        let mut cleanup_counts = self.cleanup_counts.clone();
+        let saturated = async {
+            cleanup_counts
+                .wait_for(|counts| counts.background >= self.background_limit.max(1))
+                .await
+                .is_ok()
+        };
+        tokio::pin!(saturated);
         let acquire = self.background_slots.clone().acquire_owned();
         tokio::pin!(acquire);
         loop {
@@ -184,6 +225,13 @@ impl SshTransport {
                 biased;
                 reason = wait_for_disconnect(&mut disconnected) => {
                     return Err(SshError::TransportClosed(reason));
+                }
+                is_saturated = &mut saturated => {
+                    if is_saturated {
+                        self.diagnostics.channel(Some(kind), None, ChannelEvent::OpenSaturated);
+                        return Err(SshError::OpenCleanupSaturated);
+                    }
+                    return Err(SshError::TransportClosed(self.wait_closed().await));
                 }
                 () = sleep_until(deadline) => return Err(SshError::Timeout { operation }),
                 permit = &mut acquire => {
@@ -200,22 +248,41 @@ impl SshTransport {
         }
     }
 
-    fn begin_background_admission(&self) -> Result<BackgroundAdmission<'_>, SshError> {
+    fn begin_background_admission(
+        &self,
+        kind: ChannelKind,
+    ) -> Result<BackgroundAdmission<'_>, SshError> {
         // A request waiting for a slot can still use the connection after
         // the channel holding that slot has closed.
         let mut state = self.state.lock().unwrap();
         if let Some(reason) = self.closed_reason() {
             return Err(SshError::TransportClosed(reason));
         }
+        if self.cleanup_counts.borrow().background >= self.background_limit.max(1) {
+            self.diagnostics
+                .channel(Some(kind), None, ChannelEvent::OpenSaturated);
+            return Err(SshError::OpenCleanupSaturated);
+        }
         state.background_admissions += 1;
         Ok(BackgroundAdmission(self))
+    }
+
+    pub(super) fn begin_shared_sftp_intent(&self) -> Result<SharedSftpIntent<'_>, SshError> {
+        let mut state = self.state.lock().unwrap();
+        if let Some(reason) = self.closed_reason() {
+            return Err(SshError::TransportClosed(reason));
+        }
+        state.shared_sftp_intents += 1;
+        self.record_counts(&state);
+        Ok(SharedSftpIntent(self))
     }
 
     pub(super) fn closed_reason(&self) -> Option<String> {
         self.disconnected.borrow().clone()
     }
 
-    pub(super) async fn wait_closed(&self) -> String {
+    /// Wait for the transport to stop accepting channels and return its disconnect reason.
+    pub async fn wait_closed(&self) -> String {
         wait_for_disconnect(&mut self.disconnected.clone()).await
     }
 
@@ -246,10 +313,16 @@ impl SshTransport {
         // close cannot overtake a request accepted by the transport.
         let mut state = self.state.lock().unwrap();
         let cached = request.is_cached();
-        match self.requests.try_send(request) {
+        let queue = if request.is_pty() {
+            &self.pty_requests
+        } else {
+            &self.background_requests
+        };
+        match queue.try_send(request) {
             Ok(()) => {
                 state.live_channels += 1;
                 state.cached_channels += usize::from(cached);
+                self.record_counts(&state);
             }
             Err(error) => error.into_inner().transport_closed(
                 &self
@@ -257,6 +330,19 @@ impl SshTransport {
                     .unwrap_or_else(|| TRANSPORT_CLOSED.into()),
             ),
         }
+    }
+
+    fn record_counts(&self, state: &TransportState) {
+        let cleanup = self.cleanup_counts.borrow();
+        self.diagnostics.counts(ChannelCounts {
+            active_pty: state.active_shells,
+            active_exec: state.active_exec,
+            active_sftp: state.active_sftp,
+            background_in_use: self.background_limit - self.background_slots.available_permits(),
+            background_limit: self.background_limit,
+            shared_sftp_intents: state.shared_sftp_intents,
+            pending_open_cleanup: cleanup.pty + cleanup.background,
+        });
     }
 }
 
@@ -282,13 +368,29 @@ impl Drop for BackgroundAdmission<'_> {
     }
 }
 
+pub(super) struct SharedSftpIntent<'a>(&'a SshTransport);
+
+impl Drop for SharedSftpIntent<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap();
+        state.shared_sftp_intents -= 1;
+        self.0.record_counts(&state);
+        if state.shared_sftp_intents == 0 {
+            self.0.admission_finished.notify_one();
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct TransportState {
     active_shells: usize,
+    active_exec: usize,
+    active_sftp: usize,
     // Includes queued opens, confirmations on the wire, and confirmed channels.
     live_channels: usize,
     cached_channels: usize,
     background_admissions: usize,
+    shared_sftp_intents: usize,
 }
 
 pub(super) struct Pty {
@@ -338,6 +440,31 @@ impl OpenRequest {
         )
     }
 
+    fn is_pty(&self) -> bool {
+        matches!(self, Self::Shell(_))
+    }
+
+    fn channel_kind(&self) -> ChannelKind {
+        match self {
+            Self::Shell(_) => ChannelKind::Pty,
+            Self::Exec { .. } => ChannelKind::Exec,
+            Self::Sftp { instance_id, .. } => {
+                if instance_id.is_some() {
+                    ChannelKind::SharedSftp
+                } else {
+                    ChannelKind::Sftp
+                }
+            }
+        }
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        match self {
+            Self::Shell(_) => None,
+            Self::Exec { deadline, .. } | Self::Sftp { deadline, .. } => Some(*deadline),
+        }
+    }
+
     fn prepare(&self) -> bool {
         match self {
             Self::Shell(request) => request
@@ -365,6 +492,19 @@ impl OpenRequest {
         "SSH channel open canceled"
     }
 
+    fn cancellation_at_confirmation(&mut self) -> Option<OpenCancellation> {
+        // Confirmation and the deadline can be ready in the same poll.
+        if self
+            .deadline()
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return Some(OpenCancellation::TimedOut);
+        }
+        tokio::task::unconstrained(self.wait_for_cancel())
+            .now_or_never()
+            .map(OpenCancellation::Canceled)
+    }
+
     fn transport_closed(self, reason: &str) {
         match self {
             Self::Shell(request) => request.io.finish(Ok(reason.into())),
@@ -377,14 +517,48 @@ impl OpenRequest {
         }
     }
 
-    fn open_failed(self, error: russh::Error, canceled: Option<&'static str>) {
+    fn finish_canceled(self, cancellation: OpenCancellation) -> Option<BackgroundPermit> {
+        let error = SshError::Timeout {
+            operation: self.kind(),
+        };
         match self {
-            Self::Shell(request) => request.io.finish(match (canceled, error) {
-                (Some(reason), _) => Ok(reason.into()),
-                (None, russh::Error::ChannelOpenFailure(reason)) => {
-                    Err(ChannelError::Rejected(reason))
+            Self::Shell(request) => {
+                request.io.finish(Ok(cancellation.reason().into()));
+                None
+            }
+            Self::Exec { ready, permit, .. } => {
+                if matches!(cancellation, OpenCancellation::TimedOut) {
+                    let _ = ready.send(Err(error));
                 }
-                (None, error) => Err(anyhow::Error::new(error)
+                Some(permit)
+            }
+            Self::Sftp { ready, permit, .. } => {
+                if matches!(cancellation, OpenCancellation::TimedOut) {
+                    let _ = ready.send(Err(error));
+                }
+                Some(permit)
+            }
+        }
+    }
+
+    fn cleanup_saturated(self) {
+        let error = SshError::OpenCleanupSaturated;
+        match self {
+            Self::Shell(request) => request.io.finish(Err(anyhow::Error::new(error).into())),
+            Self::Exec { ready, .. } => {
+                let _ = ready.send(Err(error));
+            }
+            Self::Sftp { ready, .. } => {
+                let _ = ready.send(Err(error));
+            }
+        }
+    }
+
+    fn open_failed(self, error: russh::Error) {
+        match self {
+            Self::Shell(request) => request.io.finish(match error {
+                russh::Error::ChannelOpenFailure(reason) => Err(ChannelError::Rejected(reason)),
+                error => Err(anyhow::Error::new(error)
                     .context("Could not open SSH session channel")
                     .into()),
             }),
@@ -531,16 +705,33 @@ enum ChannelUpdate {
     },
     BackgroundFinished {
         cached: bool,
+        active: Option<ChannelKind>,
     },
 }
 
 struct TransportActor {
     transport: SshTransport,
-    requests: Receiver<OpenRequest>,
+    pty_requests: Receiver<OpenRequest>,
+    background_requests: Receiver<OpenRequest>,
     updates: Receiver<ChannelUpdate>,
     update_tx: Sender<ChannelUpdate>,
     disconnected: watch::Sender<Option<String>>,
-    disconnect_reason: Arc<OnceLock<String>>,
+    cleanup_counts: watch::Sender<CleanupCounts>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct CleanupCounts {
+    pty: usize,
+    background: usize,
+}
+
+impl CleanupCounts {
+    fn for_kind(&mut self, kind: ChannelKind) -> &mut usize {
+        match kind {
+            ChannelKind::Pty => &mut self.pty,
+            ChannelKind::Exec | ChannelKind::Sftp | ChannelKind::SharedSftp => &mut self.background,
+        }
+    }
 }
 
 pub(super) async fn run_transport(
@@ -549,40 +740,18 @@ pub(super) async fn run_transport(
     mut connection_ended: oneshot::Receiver<()>,
     initial: OpenChannel,
     id: TransportId,
-    disconnect_reason: Arc<OnceLock<String>>,
+    diagnostics: Arc<TransportTimeline>,
     options: TransportOptions,
 ) {
-    let (request_tx, requests) = async_channel::unbounded();
-    let (update_tx, updates) = async_channel::unbounded();
-    let (disconnected, connection_status) = watch::channel(None);
-    let actor = TransportActor {
-        transport: SshTransport {
-            id,
-            requests: request_tx,
-            state: Arc::default(),
-            disconnected: connection_status,
-            background_slots: Arc::new(Semaphore::new(options.max_background_channels)),
-            admission_finished: Arc::new(Notify::new()),
-            shared_sftp: Arc::new(SharedSftp::new(
-                id,
-                options.sftp_idle_timeout,
-                options.sftp_operation_timeout,
-            )),
-        },
-        requests,
-        updates,
-        update_tx,
-        disconnected,
-        disconnect_reason,
-    };
+    let actor = TransportActor::new(id, diagnostics.clone(), options);
     actor.transport.enqueue_open(OpenRequest::Shell(initial));
 
     if let Some(interrupted) = actor.run(&client, &mut connection_ended).await {
         let result = (&mut client).await;
-        let reason = actor
-            .disconnect_reason
-            .get()
-            .cloned()
+        diagnostics.finish(result.as_ref().err(), false);
+        let reason = diagnostics
+            .disconnect_reason()
+            .map(str::to_owned)
             .unwrap_or_else(|| transport_reason(result));
         actor.abort(reason, interrupted);
         return;
@@ -595,7 +764,15 @@ pub(super) async fn run_transport(
             .await?;
         (&mut client).await
     };
-    let flushed = match tokio::time::timeout(SHUTDOWN_TIMEOUT, shutdown).await {
+    let shutdown_result = timeout(SHUTDOWN_TIMEOUT, shutdown).await;
+    diagnostics.finish(
+        shutdown_result
+            .as_ref()
+            .ok()
+            .and_then(|result| result.as_ref().err()),
+        true,
+    );
+    let flushed = match shutdown_result {
         Ok(Ok(())) => true,
         // russh reports Disconnect when the local side initiates the shutdown.
         Ok(Err(error)) => matches!(
@@ -617,6 +794,45 @@ fn transport_reason(result: Result<()>) -> String {
 }
 
 impl TransportActor {
+    fn new(
+        id: TransportId,
+        diagnostics: Arc<TransportTimeline>,
+        options: TransportOptions,
+    ) -> Self {
+        let (pty_tx, pty_requests) = async_channel::unbounded();
+        let (background_tx, background_requests) = async_channel::unbounded();
+        let (update_tx, updates) = async_channel::unbounded();
+        let (disconnected, connection_status) = watch::channel(None);
+        let (cleanup_counts, cleanup_status) = watch::channel(CleanupCounts::default());
+        let shared_sftp = Arc::new(SharedSftp::new(
+            id,
+            diagnostics.clone(),
+            options.sftp_idle_timeout,
+            options.sftp_operation_timeout,
+        ));
+        Self {
+            transport: SshTransport {
+                id,
+                pty_requests: pty_tx,
+                background_requests: background_tx,
+                state: Arc::default(),
+                disconnected: connection_status,
+                background_slots: Arc::new(Semaphore::new(options.max_background_channels)),
+                cleanup_counts: cleanup_status,
+                background_limit: options.max_background_channels,
+                admission_finished: Arc::new(Notify::new()),
+                diagnostics,
+                shared_sftp,
+            },
+            pty_requests,
+            background_requests,
+            updates,
+            update_tx,
+            disconnected,
+            cleanup_counts,
+        }
+    }
+
     /// Return interrupted opens when the peer disconnects, or `None` when idle.
     async fn run(
         &self,
@@ -626,31 +842,76 @@ impl TransportActor {
         // Confirmation borrows the russh handle. Poll opens independently so a
         // delayed response cannot hold up other channel requests.
         let mut opens = FuturesUnordered::new();
+        let mut late_opens = FuturesUnordered::new();
+        let mut pty_opens = 0;
         let mut sftp_changes = self.transport.shared_sftp.subscribe();
         let transport_id = self.transport.id;
+        let timeline = &self.transport.diagnostics;
         let mut interrupted = loop {
-            if client.is_closed() || self.disconnect_reason.get().is_some() {
+            if client.is_closed() || timeline.disconnect_reason().is_some() {
                 break Vec::new();
             }
             if self.stop_if_idle() {
                 return None;
             }
             let idle_deadline = self.transport.shared_sftp.idle_deadline();
+            let pty_cleanup = self.cleanup_counts.borrow().pty;
+            let pty_saturated = pty_cleanup >= MAX_PENDING_PTY_OPENS;
+            // Background opens already reserve their own space through the semaphore.
+            let can_receive_pty = pty_opens + pty_cleanup < MAX_PENDING_PTY_OPENS || pty_saturated;
             tokio::select! {
                 biased;
                 _ = &mut *connection_ended => break Vec::new(),
                 Ok(update) = self.updates.recv() => self.handle_update(update),
-                Some((request, canceled, result)) = opens.next(), if !opens.is_empty() => {
-                    match result {
-                        Ok(channel) => self.serve(channel, request, canceled),
-                        Err(_) if client.is_closed() || self.disconnect_reason.get().is_some() => {
-                            break vec![request];
+                Some(outcome) = opens.next(), if !opens.is_empty() => {
+                    match outcome {
+                        OpenOutcome::Finished { mut request, cancellation, result } => {
+                            pty_opens -= usize::from(request.is_pty());
+                            let kind = request.channel_kind();
+                            match result {
+                                Ok(channel) => {
+                                    let cancellation = cancellation.or_else(|| {
+                                        let cancellation = request.cancellation_at_confirmation()?;
+                                        timeline.channel(Some(kind), None, cancellation.event());
+                                        Some(cancellation)
+                                    });
+                                    if let Some(cancellation) = cancellation {
+                                        let cleanup = self.track_open_cleanup(request, cancellation, false);
+                                        late_opens.push(close_late_open(LateOpen::Confirmed(channel), cleanup, timeline));
+                                    } else {
+                                        self.serve(channel, request);
+                                    }
+                                }
+                                Err(_) if client.is_closed() || timeline.disconnect_reason().is_some() => {
+                                    break vec![request];
+                                }
+                                Err(error) => {
+                                    if !matches!(error, russh::Error::ChannelOpenFailure(_)) {
+                                        timeline.channel(Some(kind), None, ChannelEvent::OpenFailed);
+                                    }
+                                    tracing::warn!(?transport_id, kind = request.kind(), %error, "SSH session channel open failed");
+                                    let cached = request.is_cached();
+                                    if let Some(cancellation) = cancellation {
+                                        drop(request.finish_canceled(cancellation));
+                                    } else {
+                                        request.open_failed(error);
+                                    }
+                                    self.channel_finished(false, cached, None);
+                                }
+                            }
                         }
-                        Err(error) => {
-                            tracing::warn!(?transport_id, kind = request.kind(), %error, "SSH session channel open failed");
-                            self.channel_finished(false, request.is_cached());
-                            request.open_failed(error, canceled);
+                        OpenOutcome::Detached { request, cancellation, confirmation } => {
+                            pty_opens -= usize::from(request.is_pty());
+                            let kind = request.channel_kind();
+                            timeline.channel(Some(kind), None, ChannelEvent::OpenDetached);
+                            let cleanup = self.track_open_cleanup(request, cancellation, true);
+                            late_opens.push(close_late_open(LateOpen::Confirmation(confirmation), cleanup, timeline));
                         }
+                    }
+                }
+                Some((cleanup, result)) = late_opens.next(), if !late_opens.is_empty() => {
+                    if let Some((cleanup, channel)) = self.finish_cleanup_attempt(cleanup, result) {
+                        late_opens.push(close_late_open(LateOpen::Retry(channel), cleanup, timeline));
                     }
                 }
                 () = self.transport.admission_finished.notified() => {},
@@ -658,67 +919,138 @@ impl TransportActor {
                 () = wait_for_idle_deadline(idle_deadline) => {
                     self.transport.shared_sftp.evict_expired();
                 }
-                Ok(request) = self.requests.recv() => {
-                    if request.prepare() {
+                Ok(request) = self.receive_open(can_receive_pty) => {
+                    let kind = request.channel_kind();
+                    let cached = request.is_cached();
+                    if request.is_pty() && pty_saturated {
+                        timeline.channel(Some(kind), None, ChannelEvent::OpenSaturated);
+                        request.cleanup_saturated();
+                        self.channel_finished(false, cached, None);
+                    } else if request.deadline().is_some_and(|deadline| Instant::now() >= deadline) {
+                        timeline.channel(Some(kind), None, ChannelEvent::OpenTimedOut);
+                        drop(request.finish_canceled(OpenCancellation::TimedOut));
+                        self.channel_finished(false, cached, None);
+                    } else if request.prepare() {
+                        pty_opens += usize::from(request.is_pty());
                         tracing::debug!(?transport_id, kind = request.kind(), "Opening SSH session channel");
-                        opens.push(confirm_open(client, request));
+                        timeline.channel(Some(kind), None, ChannelEvent::OpenRequested);
+                        opens.push(confirm_open(client, request, timeline));
                     } else {
-                        self.channel_finished(false, request.is_cached());
+                        timeline.channel(Some(kind), None, ChannelEvent::OpenCanceled);
                         request.transport_closed("SSH channel open canceled");
+                        self.channel_finished(false, cached, None);
                     }
                 }
             }
         };
 
         // Once russh releases the session, its open confirmation inboxes close too.
-        while let Some((request, _, _)) = opens.next().await {
-            interrupted.push(request);
+        while let Some(outcome) = opens.next().await {
+            match outcome {
+                OpenOutcome::Finished { request, .. } | OpenOutcome::Detached { request, .. } => {
+                    interrupted.push(request);
+                }
+            }
         }
         Some(interrupted)
     }
 
+    async fn receive_open(
+        &self,
+        can_receive_pty: bool,
+    ) -> Result<OpenRequest, async_channel::RecvError> {
+        tokio::select! {
+            request = self.pty_requests.recv(), if can_receive_pty => request,
+            request = self.background_requests.recv() => request,
+        }
+    }
+
+    fn track_open_cleanup(
+        &self,
+        request: OpenRequest,
+        cancellation: OpenCancellation,
+        detached: bool,
+    ) -> OpenCleanup {
+        let kind = request.channel_kind();
+        let cached = request.is_cached();
+        let permit = request.finish_canceled(cancellation);
+        self.cleanup_counts
+            .send_modify(|counts| *counts.for_kind(kind) += 1);
+        if detached {
+            self.channel_finished(false, cached, None);
+        } else {
+            self.transport
+                .record_counts(&self.transport.state.lock().unwrap());
+        }
+        OpenCleanup {
+            kind,
+            permit,
+            live: (!detached).then_some(cached),
+        }
+    }
+
+    fn finish_cleanup_attempt<T>(
+        &self,
+        mut cleanup: OpenCleanup,
+        result: LateClose<T>,
+    ) -> Option<(OpenCleanup, T)> {
+        let retry = match result {
+            LateClose::Attempted {
+                channel,
+                outcome: ChannelEvent::LocalCloseTimedOut,
+            } => Some(channel),
+            _ => None,
+        };
+        if retry.is_none() {
+            self.cleanup_counts
+                .send_modify(|counts| *counts.for_kind(cleanup.kind) -= 1);
+            drop(cleanup.permit.take());
+        }
+        // An unresponsive peer should let an otherwise idle transport shut down.
+        // While it stays connected, the tracked cleanup still owns its slot.
+        if let Some(cached) = cleanup.live.take() {
+            self.channel_finished(false, cached, None);
+        } else {
+            self.transport
+                .record_counts(&self.transport.state.lock().unwrap());
+        }
+        retry.map(|channel| (cleanup, channel))
+    }
+
     fn stop_if_idle(&self) -> bool {
         let state = self.transport.state.lock().unwrap();
+        if state.shared_sftp_intents != 0 {
+            return false;
+        }
         if state.live_channels == 0 && state.background_admissions == 0 {
             self.disconnected
                 .send_replace(Some(TRANSPORT_CLOSED.into()));
-            self.requests.close();
+            self.pty_requests.close();
+            self.background_requests.close();
             return true;
         }
         if state.cached_channels > 0 && state.live_channels == state.cached_channels {
-            self.transport.shared_sftp.evict_if_idle();
+            self.transport.shared_sftp.evict_for_transport_idle();
         }
         false
     }
 
-    fn serve(
-        &self,
-        channel: Channel<client::Msg>,
-        request: OpenRequest,
-        canceled: Option<&'static str>,
-    ) {
+    fn serve(&self, channel: Channel<client::Msg>, request: OpenRequest) {
         let disconnected = self.disconnected.subscribe();
         let channel_id = channel.id();
+        let kind = request.channel_kind();
+        let timeline = self.transport.diagnostics.clone();
+        timeline.channel(Some(kind), Some(channel_id), ChannelEvent::OpenConfirmed);
         tracing::debug!(transport_id = ?self.transport.id, ?channel_id, kind = request.kind(), "SSH session channel confirmed");
-        let cached = request.is_cached();
         match request {
             OpenRequest::Shell(request) => {
                 tokio::spawn(serve_shell(
                     channel,
                     request,
-                    canceled,
                     self.update_tx.clone(),
                     disconnected,
+                    timeline,
                 ));
-            }
-            OpenRequest::Exec { permit, .. } | OpenRequest::Sftp { permit, .. }
-                if canceled.is_some() =>
-            {
-                self.spawn_background(permit, cached, channel_id, async move {
-                    let (reader, writer) = channel.split();
-                    drop(reader);
-                    close_channel(&writer, false).await;
-                });
             }
             OpenRequest::Exec {
                 command,
@@ -728,10 +1060,19 @@ impl TransportActor {
                 permit,
             } => {
                 self.spawn_background(
-                    permit,
+                    Some(permit),
                     false,
+                    Some(kind),
                     channel_id,
-                    serve_exec(channel, command, options, deadline, ready, disconnected),
+                    serve_exec(
+                        channel,
+                        command,
+                        options,
+                        deadline,
+                        ready,
+                        disconnected,
+                        timeline,
+                    ),
                 );
             }
             OpenRequest::Sftp {
@@ -742,10 +1083,11 @@ impl TransportActor {
             } => {
                 let cache = instance_id.map(|id| (self.transport.shared_sftp.clone(), id));
                 self.spawn_background(
-                    permit,
+                    Some(permit),
                     cache.is_some(),
+                    Some(kind),
                     channel_id,
-                    serve_sftp(channel, ready, deadline, disconnected, cache),
+                    serve_sftp(channel, ready, deadline, disconnected, cache, timeline),
                 );
             }
         }
@@ -753,25 +1095,37 @@ impl TransportActor {
 
     fn spawn_background(
         &self,
-        permit: BackgroundPermit,
+        permit: Option<BackgroundPermit>,
         cached: bool,
-        channel_id: russh::ChannelId,
+        active: Option<ChannelKind>,
+        channel_id: ChannelId,
         channel: impl Future<Output = ()> + Send + 'static,
     ) {
         let updates = self.update_tx.clone();
         let transport_id = self.transport.id;
+        {
+            let mut state = self.transport.state.lock().unwrap();
+            state.active_exec += usize::from(matches!(active, Some(ChannelKind::Exec)));
+            state.active_sftp += usize::from(matches!(
+                active,
+                Some(ChannelKind::Sftp | ChannelKind::SharedSftp)
+            ));
+            self.transport.record_counts(&state);
+        }
         tokio::spawn(async move {
             channel.await;
             tracing::debug!(?transport_id, ?channel_id, "SSH background channel closed");
             drop(permit);
-            let _ = updates.try_send(ChannelUpdate::BackgroundFinished { cached });
+            let _ = updates.try_send(ChannelUpdate::BackgroundFinished { cached, active });
         });
     }
 
     fn handle_update(&self, update: ChannelUpdate) {
         match update {
             ChannelUpdate::Opened { events, ready } => {
-                self.transport.state.lock().unwrap().active_shells += 1;
+                let mut state = self.transport.state.lock().unwrap();
+                state.active_shells += 1;
+                self.transport.record_counts(&state);
                 tracing::debug!(transport_id = ?self.transport.id, "SSH PTY shell ready");
                 let _ = events.try_send(SshEvent::Phase(ConnectionPhase::Connected));
                 let _ = events.try_send(SshEvent::TransportReady(self.transport.clone()));
@@ -779,18 +1133,26 @@ impl TransportActor {
             }
             ChannelUpdate::Finished { io, active, result } => {
                 tracing::debug!(transport_id = ?self.transport.id, ?result, "SSH PTY channel closed");
-                self.channel_finished(active, false);
+                self.channel_finished(active, false, None);
                 io.finish(result);
             }
-            ChannelUpdate::BackgroundFinished { cached } => self.channel_finished(false, cached),
+            ChannelUpdate::BackgroundFinished { cached, active } => {
+                self.channel_finished(false, cached, active);
+            }
         }
     }
 
-    fn channel_finished(&self, active_shell: bool, cached: bool) {
+    fn channel_finished(&self, active_shell: bool, cached: bool, active: Option<ChannelKind>) {
         let mut state = self.transport.state.lock().unwrap();
         state.live_channels -= 1;
         state.cached_channels -= usize::from(cached);
         state.active_shells -= usize::from(active_shell);
+        state.active_exec -= usize::from(matches!(active, Some(ChannelKind::Exec)));
+        state.active_sftp -= usize::from(matches!(
+            active,
+            Some(ChannelKind::Sftp | ChannelKind::SharedSftp)
+        ));
+        self.transport.record_counts(&state);
     }
 
     fn abort(&self, reason: String, interrupted: Vec<OpenRequest>) {
@@ -798,8 +1160,11 @@ impl TransportActor {
         {
             let mut state = self.transport.state.lock().unwrap();
             self.disconnected.send_replace(Some(reason.clone()));
-            self.requests.close();
+            self.pty_requests.close();
+            self.background_requests.close();
             state.active_shells = 0;
+            state.active_exec = 0;
+            state.active_sftp = 0;
             state.live_channels = 0;
             state.cached_channels = 0;
         }
@@ -807,7 +1172,11 @@ impl TransportActor {
         for request in interrupted {
             request.transport_closed(&reason);
         }
-        while let Ok(request) = self.requests.try_recv() {
+        while let Ok(request) = self
+            .pty_requests
+            .try_recv()
+            .or_else(|_| self.background_requests.try_recv())
+        {
             request.transport_closed(&reason);
         }
         while let Ok(update) = self.updates.try_recv() {
@@ -825,24 +1194,161 @@ async fn wait_for_idle_deadline(deadline: Option<Instant>) {
     }
 }
 
-async fn confirm_open(
-    client: &client::Handle<SessionHandler>,
-    mut request: OpenRequest,
-) -> (
-    OpenRequest,
-    Option<&'static str>,
-    Result<Channel<client::Msg>, russh::Error>,
-) {
-    let confirmation = client.channel_open_session();
-    tokio::pin!(confirmation);
-    tokio::select! {
-        biased;
-        result = &mut confirmation => (request, None, result),
-        reason = request.wait_for_cancel() => {
-            // Keep polling a canceled open so a late confirmation is explicitly closed.
-            (request, Some(reason), confirmation.await)
+type OpenResult = Result<Channel<client::Msg>, russh::Error>;
+type OpenConfirmation<'a> = Pin<Box<dyn Future<Output = OpenResult> + Send + 'a>>;
+
+#[derive(Clone, Copy)]
+enum OpenCancellation {
+    Canceled(&'static str),
+    TimedOut,
+}
+
+impl OpenCancellation {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Canceled(reason) => reason,
+            Self::TimedOut => "SSH channel open timed out",
         }
     }
+
+    fn event(self) -> ChannelEvent {
+        match self {
+            Self::Canceled(_) => ChannelEvent::OpenCanceled,
+            Self::TimedOut => ChannelEvent::OpenTimedOut,
+        }
+    }
+}
+
+enum OpenOutcome<'a> {
+    Finished {
+        request: OpenRequest,
+        cancellation: Option<OpenCancellation>,
+        result: OpenResult,
+    },
+    Detached {
+        request: OpenRequest,
+        cancellation: OpenCancellation,
+        confirmation: OpenConfirmation<'a>,
+    },
+}
+
+async fn confirm_open<'a>(
+    client: &'a client::Handle<SessionHandler>,
+    mut request: OpenRequest,
+    timeline: &TransportTimeline,
+) -> OpenOutcome<'a> {
+    let mut confirmation: OpenConfirmation<'_> = Box::pin(client.channel_open_session());
+    let deadline = request.deadline();
+    let cancellation = tokio::select! {
+        biased;
+        result = &mut confirmation => return OpenOutcome::Finished { request, cancellation: None, result },
+        () = wait_for_idle_deadline(deadline) => OpenCancellation::TimedOut,
+        reason = request.wait_for_cancel() => OpenCancellation::Canceled(reason),
+    };
+    timeline.channel(Some(request.channel_kind()), None, cancellation.event());
+    // russh still owns the on-wire request. Retain its receiver across the
+    // grace period so a later confirmation can be explicitly closed.
+    match timeout(OPEN_CANCEL_GRACE, &mut confirmation).await {
+        Ok(result) => OpenOutcome::Finished {
+            request,
+            cancellation: Some(cancellation),
+            result,
+        },
+        Err(_) => OpenOutcome::Detached {
+            request,
+            cancellation,
+            confirmation,
+        },
+    }
+}
+
+struct OpenCleanup {
+    kind: ChannelKind,
+    permit: Option<BackgroundPermit>,
+    // Retain live-channel accounting through a canceled open's first Close attempt.
+    live: Option<bool>,
+}
+
+enum LateOpen<'a> {
+    Confirmation(OpenConfirmation<'a>),
+    Confirmed(Channel<client::Msg>),
+    Retry(ClosingChannel),
+}
+
+enum LateClose<T> {
+    Gone,
+    Attempted { channel: T, outcome: ChannelEvent },
+}
+
+struct ClosingChannel {
+    reader: ChannelReadHalf,
+    writer: ChannelWriteHalf<client::Msg>,
+}
+
+async fn close_late_open(
+    source: LateOpen<'_>,
+    cleanup: OpenCleanup,
+    timeline: &TransportTimeline,
+) -> (OpenCleanup, LateClose<ClosingChannel>) {
+    let kind = cleanup.kind;
+    let channel = match source {
+        LateOpen::Retry(channel) => {
+            let result =
+                close_unused_channel(channel, kind, timeline, LATE_CLOSE_RETRY_DELAY).await;
+            return (cleanup, result);
+        }
+        LateOpen::Confirmed(channel) => channel,
+        LateOpen::Confirmation(confirmation) => match confirmation.await {
+            Ok(channel) => channel,
+            Err(error) => {
+                if !matches!(error, russh::Error::ChannelOpenFailure(_)) {
+                    timeline.channel(Some(kind), None, ChannelEvent::OpenFailed);
+                }
+                return (cleanup, LateClose::Gone);
+            }
+        },
+    };
+    timeline.channel(Some(kind), Some(channel.id()), ChannelEvent::OpenConfirmed);
+    let (reader, writer) = channel.split();
+    let result = close_unused_channel(
+        ClosingChannel { reader, writer },
+        kind,
+        timeline,
+        Duration::ZERO,
+    )
+    .await;
+    (cleanup, result)
+}
+
+async fn close_unused_channel(
+    mut channel: ClosingChannel,
+    kind: ChannelKind,
+    timeline: &TransportTimeline,
+    retry_delay: Duration,
+) -> LateClose<ClosingChannel> {
+    let queue_close = async {
+        if !retry_delay.is_zero() {
+            sleep(retry_delay).await;
+        }
+        close_outcome(channel.writer.close()).await
+    };
+    let peer_closed = async {
+        // Drain the inbox while CLOSE waits for space in the russh command queue.
+        while let Some(message) = channel.reader.wait().await {
+            if matches!(message, ChannelMsg::Close) {
+                break;
+            }
+        }
+    };
+    let outcome = tokio::select! {
+        biased;
+        // A busy inbound channel can consume the task's cooperative budget.
+        event = queue_close => event,
+        () = peer_closed => return LateClose::Gone,
+    };
+    timeline.channel(Some(kind), Some(channel.writer.id()), outcome);
+    // A SendError means russh already closed its session command receiver.
+    LateClose::Attempted { channel, outcome }
 }
 
 pub(super) async fn wait_for_disconnect(
@@ -870,19 +1376,15 @@ pub(super) async fn resolve_transport_error(
 async fn serve_shell(
     mut channel: Channel<client::Msg>,
     OpenChannel { pty, mut io }: OpenChannel,
-    canceled: Option<&'static str>,
     updates: Sender<ChannelUpdate>,
     mut disconnected: watch::Receiver<Option<String>>,
+    timeline: Arc<TransportTimeline>,
 ) {
-    let initialization = if let Some(reason) = canceled {
-        Ok(Some(reason.into()))
-    } else {
-        tokio::select! {
-            biased;
-            reason = wait_for_disconnect(&mut disconnected) => Ok(Some(reason)),
-            reason = io.commands.wait_for_cancel(&io.events) => Ok(Some(reason.into())),
-            result = initialize_shell(&mut channel, &pty, &io.events) => result.map(|()| None),
-        }
+    let initialization = tokio::select! {
+        biased;
+        reason = wait_for_disconnect(&mut disconnected) => Ok(Some(reason)),
+        reason = io.commands.wait_for_cancel(&io.events) => Ok(Some(reason.into())),
+        result = initialize_shell(&mut channel, &pty, &io.events) => result.map(|()| None),
     };
     let (reader, writer) = channel.split();
     let mut active = false;
@@ -931,7 +1433,7 @@ async fn serve_shell(
         result => result,
     };
 
-    close_channel(&writer, active).await;
+    close_channel(&writer, active, &timeline, ChannelKind::Pty).await;
     if let Err(error) = updates.try_send(ChannelUpdate::Finished { io, active, result })
         && let ChannelUpdate::Finished { io, .. } = error.into_inner()
     {
@@ -939,15 +1441,54 @@ async fn serve_shell(
     }
 }
 
-async fn close_channel(writer: &ChannelWriteHalf<client::Msg>, send_eof: bool) {
-    let shutdown = async {
-        if send_eof {
-            let _ = writer.eof().await;
-        }
-        // Close confirmed channels even when a setup request was never sent.
-        let _ = writer.close().await;
-    };
-    let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, shutdown).await;
+pub(super) async fn close_channel(
+    writer: &ChannelWriteHalf<client::Msg>,
+    send_eof: bool,
+    timeline: &TransportTimeline,
+    kind: ChannelKind,
+) {
+    let id = Some(writer.id());
+    let record = |event| timeline.channel(Some(kind), id, event);
+    shutdown_channel(send_eof, writer.eof(), writer.close(), record).await;
+}
+
+pub(super) async fn send_channel_eof(
+    writer: &ChannelWriteHalf<client::Msg>,
+    timeline: &TransportTimeline,
+    kind: ChannelKind,
+) -> ChannelEvent {
+    let event = eof_outcome(writer.eof()).await;
+    timeline.channel(Some(kind), Some(writer.id()), event);
+    event
+}
+
+async fn eof_outcome<E>(eof: impl Future<Output = Result<(), E>>) -> ChannelEvent {
+    match timeout(CHANNEL_EOF_TIMEOUT, eof).await {
+        Ok(Ok(())) => ChannelEvent::LocalEofQueued,
+        Ok(Err(_)) => ChannelEvent::LocalEofFailed,
+        Err(_) => ChannelEvent::LocalEofTimedOut,
+    }
+}
+
+async fn shutdown_channel<E>(
+    send_eof: bool,
+    eof: impl Future<Output = Result<(), E>>,
+    close: impl Future<Output = Result<(), E>>,
+    mut record: impl FnMut(ChannelEvent),
+) {
+    if send_eof {
+        record(eof_outcome(eof).await);
+    }
+    // Close confirmed channels even if EOF could not be queued.
+    record(close_outcome(close).await);
+}
+
+async fn close_outcome<E>(close: impl Future<Output = Result<(), E>>) -> ChannelEvent {
+    match timeout(CHANNEL_CLOSE_TIMEOUT, close).await {
+        Ok(Ok(())) => ChannelEvent::LocalCloseQueued,
+        Ok(Err(_)) => ChannelEvent::LocalCloseFailed,
+        Err(_) => ChannelEvent::LocalCloseTimedOut,
+    }
 }
 
 async fn initialize_shell(
@@ -1025,4 +1566,107 @@ fn forward_channel_output(message: ChannelMsg, events: &Sender<SshEvent>) -> Res
     events
         .try_send(event)
         .map_err(|_| anyhow::anyhow!("SSH event receiver closed"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn late_close_queue_timeout_keeps_cleanup_and_background_slot_until_retry() {
+        let id = TransportId::next();
+        let actor = TransportActor::new(
+            id,
+            Arc::new(TransportTimeline::new(id)),
+            TransportOptions {
+                max_background_channels: 1,
+                ..TransportOptions::default()
+            },
+        );
+        let permit = BackgroundPermit {
+            _permit: actor
+                .transport
+                .background_slots
+                .clone()
+                .acquire_owned()
+                .await
+                .unwrap(),
+        };
+        let (ready, response) = oneshot::channel();
+        actor.transport.enqueue_open(OpenRequest::Exec {
+            command: Vec::new(),
+            options: ExecOptions::default(),
+            deadline: Instant::now(),
+            ready,
+            permit,
+        });
+        let mut request = actor.background_requests.try_recv().unwrap();
+        let cancellation = request.cancellation_at_confirmation().unwrap();
+        assert!(matches!(cancellation, OpenCancellation::TimedOut));
+        let cleanup = actor.track_open_cleanup(request, cancellation, false);
+        assert!(matches!(
+            response.await.unwrap(),
+            Err(SshError::Timeout { .. })
+        ));
+        let (writer, mut queue) = tokio::sync::mpsc::channel(1);
+        writer.try_send(()).unwrap();
+
+        let outcome = close_outcome(writer.send(())).await;
+        assert_eq!(outcome, ChannelEvent::LocalCloseTimedOut);
+        let (cleanup, writer) = actor
+            .finish_cleanup_attempt(
+                cleanup,
+                LateClose::Attempted {
+                    channel: writer,
+                    outcome,
+                },
+            )
+            .expect("timed out CLOSE must stay tracked");
+        assert_eq!(actor.cleanup_counts.borrow().background, 1);
+        assert_eq!(actor.transport.background_slots.available_permits(), 0);
+        assert!(matches!(
+            actor.transport.open_sftp().now_or_never(),
+            Some(Err(SshError::OpenCleanupSaturated))
+        ));
+
+        queue.recv().await.unwrap();
+        let outcome = close_outcome(writer.send(())).await;
+        assert_eq!(outcome, ChannelEvent::LocalCloseQueued);
+        assert!(
+            actor
+                .finish_cleanup_attempt(
+                    cleanup,
+                    LateClose::Attempted {
+                        channel: writer,
+                        outcome
+                    }
+                )
+                .is_none()
+        );
+        assert_eq!(queue.try_recv(), Ok(()));
+        assert_eq!(actor.cleanup_counts.borrow().background, 0);
+        assert_eq!(actor.transport.background_slots.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn channel_close_retains_its_budget_after_eof_times_out() {
+        let mut events = Vec::new();
+        shutdown_channel(
+            true,
+            std::future::pending::<Result<(), russh::Error>>(),
+            async {
+                tokio::time::sleep(CHANNEL_EOF_TIMEOUT).await;
+                Ok(())
+            },
+            |event| events.push(event),
+        )
+        .await;
+        assert_eq!(
+            events,
+            [
+                ChannelEvent::LocalEofTimedOut,
+                ChannelEvent::LocalCloseQueued
+            ]
+        );
+    }
 }

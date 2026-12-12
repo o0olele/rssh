@@ -61,6 +61,7 @@ enum Placement {
 
 struct AppPane {
     profile: SessionProfile,
+    instance: usize,
     auth: AuthMaterial,
     generation: u64,
     session: PaneSession,
@@ -192,6 +193,7 @@ impl AppView {
     }
 
     fn focus_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.shell.rail_popup = false;
         if self.modal.is_some() || self.palette.is_some() {
             return;
         }
@@ -354,11 +356,17 @@ impl AppView {
         };
         let view =
             cx.new(|cx| TerminalPane::new(session.terminal.lock().clone(), session.input(), cx));
+        // Keep a clone's number across tab insertion, closure and reconnect.
+        let instance = self
+            .panes
+            .get(&id)
+            .map_or_else(|| self.next_instance(&profile.name), |pane| pane.instance);
         self.remove_pane(id);
         self.panes.insert(
             id,
             AppPane {
                 profile,
+                instance,
                 auth,
                 generation,
                 session,
@@ -646,6 +654,13 @@ impl AppView {
         }
     }
 
+    fn select_pane(&mut self, pane: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(index) = self.tab_containing(pane) {
+            self.tabs[index].focus_pane(pane);
+            self.select_tab(index, window, cx);
+        }
+    }
+
     fn focus_direction(
         &mut self,
         direction: Direction,
@@ -660,12 +675,35 @@ impl AppView {
         }
     }
 
-    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
-        if self.focus_mode {
+    fn rail_visible(&self) -> bool {
+        if self.shell.compact {
+            self.shell.rail_popup
+        } else {
+            self.settings.sidebar_visible && !self.focus_mode
+        }
+    }
+
+    fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shell.compact {
+            self.shell.rail_popup = !self.shell.rail_popup;
+            if self.shell.rail_popup {
+                self.shell.rail_previous_focus = window.focused(cx);
+                self.shell.rail_search_focus(cx).focus(window, cx);
+            } else if let Some(previous) = self.shell.rail_previous_focus.take()
+                && previous.is_rendered(window)
+            {
+                previous.focus(window, cx);
+            } else {
+                self.focus_workspace(window, cx);
+            }
+        } else if self.focus_mode {
             self.focus_mode = false;
         } else {
             self.settings.sidebar_visible = !self.settings.sidebar_visible;
             self.save_settings(cx);
+            if !self.settings.sidebar_visible {
+                self.focus_workspace(window, cx);
+            }
         }
         cx.notify();
     }
@@ -887,7 +925,7 @@ impl AppView {
                 (true, false, false, "k") | (true, false, true, "p") => {
                     self.open_palette(window, cx)
                 }
-                (true, false, false, "b") => self.toggle_sidebar(cx),
+                (true, false, false, "b") => self.toggle_sidebar(window, cx),
                 (true, false, true, "t") => self.open_quick(window, cx),
                 (true, false, true, "n") => self.clone_active(window, cx),
                 (true, false, false, "w") => self.close_active(window, cx),
@@ -918,9 +956,14 @@ impl AppView {
                 (true, false, _, "=" | "+" | "equal") => self.zoom(1, cx),
                 (true, false, false, "-" | "minus") => self.zoom(-1, cx),
                 (true, false, false, "0") => self.zoom(0, cx),
+                (false, false, false, "escape") if self.shell.rail_popup => {
+                    self.toggle_sidebar(window, cx)
+                }
                 (false, false, false, "escape") if self.close_agent_drawer_popup(window, cx) => {}
                 (false, false, false, "escape")
-                    if self.agent.open && self.cancel_agent_turn(cx) => {}
+                    if self.agent.open
+                        && self.agent_drawer_ui.focus.contains_focused(window, cx)
+                        && self.cancel_agent_turn(cx) => {}
                 (true, false, _, "c" | "C")
                     if self.agent_drawer_ui.timeline_focus.is_focused(window) =>
                 {
@@ -930,27 +973,16 @@ impl AppView {
                     }
                 }
                 (false, false, false, "escape") | (true, false, false, "c") => {
-                    if key == "c"
-                        && !self.active_pane().is_some_and(|id| {
-                            self.panes[&id].view.read(cx).has_keyboard_focus(window)
-                        })
-                    {
-                        return;
-                    }
+                    let Some(id) = self.active_pane() else { return };
+                    let pane = &self.panes[&id];
+                    let terminal = pane.view.read(cx);
+                    let focused = terminal.has_keyboard_focus(window);
                     let closed_search = key == "escape"
-                        && self.active_pane().is_some_and(|id| {
-                            self.panes[&id]
-                                .view
-                                .update(cx, |view, cx| view.close_search(window, cx))
-                        });
-                    if !closed_search
-                        && !self
-                            .active_pane()
-                            .is_some_and(|id| self.panes[&id].session.cancel_transfer())
-                        && !self
-                            .active_transfer()
-                            .is_some_and(|(id, _)| self.panes[&id].session.cancel_transfer())
-                    {
+                        && (focused || terminal.search_focused(window, cx))
+                        && pane
+                            .view
+                            .update(cx, |view, cx| view.close_search(window, cx));
+                    if !(closed_search || focused && pane.session.cancel_transfer()) {
                         return;
                     }
                 }
@@ -1040,22 +1072,69 @@ fn folder_picker(
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = RsshTokens::new(self.settings.theme);
+        let workspace_width = f32::from(window.viewport_size().width);
+        let terminal_width = f32::from(rssh_terminal::TerminalElement::width_for_columns(
+            80,
+            &self.settings.terminal_font_family,
+            px(self.settings.terminal_font_size),
+            self.settings.terminal_ligatures,
+            window,
+            cx,
+        ))
+        .ceil();
+        let drawer_width = self.agent_drawer_width(workspace_width, terminal_width);
+        // Windows can give a hidden or newly opened GPUI window a zero-size
+        // viewport before its first resize. Preserve normal Tab order until then.
+        // Keep the resizer mounted until mouse-up so crossing the threshold
+        // during a drag cannot drop its capture or lose the saved width.
+        if self.shell.rail_drag_start.is_none() {
+            self.shell.compact = workspace_width > 0.
+                && workspace_width - drawer_width - self.session_rail_width() < terminal_width;
+        }
+        if !self.shell.compact || self.modal.is_some() || self.palette.is_some() {
+            self.shell.rail_popup = false;
+        }
+        if !self.shell.rail_popup {
+            self.shell.rail_previous_focus = None;
+        }
+        if !self.rail_visible() && self.shell.rail_search_focus(cx).is_focused(window) {
+            self.focus_workspace(window, cx);
+        }
         let title = self.render_title_bar(window, cx).into_any_element();
-        let rail = (self.settings.sidebar_visible && !self.focus_mode)
-            .then(|| self.render_rail(window, cx));
+        let rail =
+            (self.rail_visible() && !self.shell.compact).then(|| self.render_rail(window, cx));
+        let popup = self.shell.rail_popup.then(|| {
+            div()
+                .id("floating-session-rail")
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left_0()
+                .w(px(self.session_rail_width()))
+                .occlude()
+                .shadow_lg()
+                .on_mouse_down_out(cx.listener(
+                    |app, event: &gpui_kit::MouseDownEvent, window, cx| {
+                        if event.position.y >= px(38.) && app.shell.rail_popup {
+                            app.toggle_sidebar(window, cx);
+                        }
+                    },
+                ))
+                .child(self.render_rail(window, cx))
+        });
         let content = if self.active_tab.is_some() {
             self.terminal_workspace(window, cx)
         } else {
             self.render_launchpad(window, cx).into_any_element()
         };
         let footer = self.render_footer(window, cx);
-        let transfers = self.render_transfer_overlays(window, cx);
+        let transfers = self.render_transfer_overlays(workspace_width - drawer_width, cx);
         let modal = self.render_modal(window, cx);
         let palette = self.render_palette(window, cx);
         let agent_drawer = self
             .agent
             .open
-            .then(|| self.render_agent_drawer(window, cx));
+            .then(|| self.render_agent_drawer(drawer_width, window, cx));
         div()
             .id("rssh")
             .relative()
@@ -1070,6 +1149,7 @@ impl Render for AppView {
             .child(title)
             .child(
                 div()
+                    .relative()
                     .flex()
                     .flex_1()
                     .min_h(px(0.))
@@ -1085,7 +1165,8 @@ impl Render for AppView {
                             .bg(tokens.bg_canvas)
                             .child(content),
                     )
-                    .children(agent_drawer),
+                    .children(agent_drawer)
+                    .children(popup),
             )
             .child(footer)
             .children(palette)
@@ -1115,6 +1196,12 @@ fn main() {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
     let mut errors = Vec::new();
+    let (diagnostic_warnings, warnings) = async_channel::bounded(1);
+    if let Err(error) = rssh_config::diagnostics::initialize(move |error| {
+        let _ = diagnostic_warnings.try_send(error);
+    }) {
+        errors.push(error.to_string());
+    }
     let store = ConfigStore::new()
         .map_err(|error| errors.push(error.to_string()))
         .ok();
@@ -1165,6 +1252,21 @@ fn main() {
             }) {
                 Ok((handle, entity)) => {
                     install_key_interceptor(handle, &entity, cx);
+                    entity.update(cx, |_, cx| {
+                        cx.spawn(async move |app, cx| {
+                            while let Ok(error) = warnings.recv().await {
+                                if app
+                                    .update(cx, |app, cx| {
+                                        app.show_toast(error.to_string(), None, cx)
+                                    })
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        })
+                        .detach();
+                    });
                     cx.activate(true);
                 }
                 Err(error) => {

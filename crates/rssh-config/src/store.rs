@@ -18,6 +18,21 @@ use crate::{
 pub const DEFAULT_RECENT_SESSIONS_LIMIT: usize = 6;
 const AGENTS_FILENAME: &str = "agents.toml";
 
+/// Resolve the diagnostic directory, preferring local application data.
+pub fn diagnostic_log_directory() -> Result<PathBuf, ConfigError> {
+    diagnostic_log_directory_from(dirs::data_local_dir(), dirs::config_dir)
+}
+
+fn diagnostic_log_directory_from(
+    local_data: Option<PathBuf>,
+    config: impl FnOnce() -> Option<PathBuf>,
+) -> Result<PathBuf, ConfigError> {
+    local_data
+        .or_else(config)
+        .map(|directory| directory.join("rssh").join("logs"))
+        .ok_or(ConfigError::NoConfigDirectory)
+}
+
 #[derive(Clone, Debug)]
 pub struct ConfigStore {
     dir: PathBuf,
@@ -334,6 +349,25 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn diagnostic_logs_prefer_local_data_and_fall_back_to_config() {
+        let local = PathBuf::from("Local");
+        let config = PathBuf::from("Roaming");
+        assert_eq!(
+            diagnostic_log_directory_from(Some(local.clone()), || panic!("local data available"))
+                .unwrap(),
+            local.join("rssh").join("logs")
+        );
+        assert_eq!(
+            diagnostic_log_directory_from(None, || Some(config.clone())).unwrap(),
+            config.join("rssh").join("logs")
+        );
+        assert!(matches!(
+            diagnostic_log_directory_from(None, || None),
+            Err(ConfigError::NoConfigDirectory)
+        ));
     }
 
     #[test]

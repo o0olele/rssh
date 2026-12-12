@@ -76,6 +76,7 @@ fn check_terminal_tab_and_backtab() {
                         app.panes.insert(
                             id,
                             AppPane {
+                                instance: 1,
                                 profile: SessionProfile::new("Test session", "localhost", "user"),
                                 auth: AuthMaterial::KeyboardInteractive,
                                 generation,

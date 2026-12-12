@@ -5,7 +5,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Bounds, ClipboardItem, Context, CursorStyle, DragMoveEvent,
-    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, FontWeight,
+    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable as _, FontWeight,
     InteractiveElement as _, IntoElement as _, KeyBinding, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, NoAction, ParentElement as _, Pixels, Point,
     Render, ScrollEvent, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
@@ -289,7 +289,16 @@ impl AppView {
                     )
                 })
             } else {
-                pane.session.last_error.clone()
+                pane.session
+                    .disconnect_reason()
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        pane.session
+                            .transport_diagnostics()?
+                            .disconnect_summary()
+                            .map(|summary| summary.to_string())
+                    })
+                    .or_else(|| pane.session.last_error.clone())
             };
             let card = card.children(error.map(|error| {
                 div()
@@ -477,6 +486,12 @@ impl TerminalPane {
 
     pub(crate) fn has_keyboard_focus(&self, window: &Window) -> bool {
         self.focus.is_focused(window)
+    }
+
+    pub(crate) fn search_focused(&self, window: &Window, cx: &App) -> bool {
+        self.search
+            .as_ref()
+            .is_some_and(|search| search.input.read(cx).focus_handle(cx).is_focused(window))
     }
 
     fn copy(&self, cx: &mut Context<Self>) -> bool {

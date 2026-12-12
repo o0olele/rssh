@@ -1,10 +1,13 @@
 use std::future::{Future, poll_fn};
 
+use rssh_config::diagnostics::{
+    DisconnectClass, SharedSftpEvent, SharedSftpEviction, TimelineEvent, TransportSnapshot,
+};
 use russh::Disconnect;
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::protocol::{Status, StatusCode};
 
-use super::remote_tools::{NOTES, SftpBehavior};
+use super::remote_tools::{FinalSftpFrame, NOTES, SftpBehavior};
 use super::remote_tools_tests::{
     close_shell, closed_with_eof, exec_requested, loopback, sftp_requested,
 };
@@ -72,6 +75,19 @@ async fn controlled_loopback() -> (Loopback, Receiver<server::Handle>) {
     let (send_handle, handles) = async_channel::unbounded();
     let server = loopback(SftpBehavior::EnabledWithControl(send_handle)).await;
     (server, handles)
+}
+
+async fn disconnect_snapshot(diagnostics: &TransportDiagnostics) -> &TransportSnapshot {
+    timeout(TEST_TIMEOUT, async {
+        loop {
+            if let Some(snapshot) = diagnostics.snapshot() {
+                break snapshot;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap()
 }
 
 #[tokio::test]
@@ -194,6 +210,20 @@ async fn shared_sftp_operation_timeout_evicts_the_channel() {
     close_shell(&server, &shell, shell_id).await;
     closed_with_eof(&server, rebuilt).await;
     server.graceful_disconnect().await;
+    let diagnostics = transport.diagnostics();
+    assert!(
+        disconnect_snapshot(&diagnostics)
+            .await
+            .timeline()
+            .iter()
+            .any(|entry| matches!(
+                entry.event,
+                TimelineEvent::SharedSftp {
+                    event: SharedSftpEvent::Evicted(SharedSftpEviction::Timeout),
+                    ..
+                }
+            ))
+    );
 }
 
 #[tokio::test]
@@ -252,6 +282,46 @@ async fn remote_sftp_channel_close_ends_the_operation_and_allows_rebuild() {
     close_shell(&server, &shell, shell_id).await;
     closed_with_eof(&server, rebuilt).await;
     server.graceful_disconnect().await;
+}
+
+async fn final_sftp_frame(frame: FinalSftpFrame) {
+    let server = loopback(SftpBehavior::FinalFrame(frame)).await;
+    let (shell, transport, shell_id, _socket) =
+        server.connect_with_options(background_limit(1)).await;
+    let channel = open_shared_sftp(&server, &transport).await;
+    let result = timeout(TEST_TIMEOUT, transport.sftp_stat("/final"))
+        .await
+        .unwrap();
+    if matches!(frame, FinalSftpFrame::Truncated) {
+        assert!(
+            matches!(result, Err(SshError::ChannelClosed { .. })),
+            "{result:?}"
+        );
+    } else {
+        assert_eq!(result.unwrap().kind, RemoteFileKind::Dir);
+    }
+    closed_with_eof(&server, channel).await;
+
+    let rebuilt = open_shared_sftp(&server, &transport).await;
+    assert_ne!(rebuilt, channel);
+    close_shell(&server, &shell, shell_id).await;
+    closed_with_eof(&server, rebuilt).await;
+    server.graceful_disconnect().await;
+}
+
+#[tokio::test]
+async fn sftp_complete_final_frame_is_delivered_before_peer_eof() {
+    final_sftp_frame(FinalSftpFrame::Complete).await;
+}
+
+#[tokio::test]
+async fn sftp_fragmented_final_frame_is_delivered_before_peer_eof() {
+    final_sftp_frame(FinalSftpFrame::Fragmented).await;
+}
+
+#[tokio::test]
+async fn sftp_truncated_final_frame_reports_channel_closed_and_rebuilds() {
+    final_sftp_frame(FinalSftpFrame::Truncated).await;
 }
 
 #[tokio::test]
@@ -410,6 +480,25 @@ async fn queued_exec_acquires_the_slot_after_active_shared_sftp_becomes_idle() {
 }
 
 #[tokio::test]
+async fn idle_shared_sftp_releases_the_only_background_slot_for_independent_sftp() {
+    let server = loopback(SftpBehavior::Enabled).await;
+    let (shell, transport, shell_id, _socket) =
+        server.connect_with_options(background_limit(1)).await;
+    let cached = open_shared_sftp(&server, &transport).await;
+    let independent = timeout(TEST_TIMEOUT, transport.open_sftp())
+        .await
+        .unwrap()
+        .unwrap();
+    closed_with_eof(&server, cached).await;
+    let channel = sftp_requested(&server).await;
+    assert_ne!(cached, channel);
+    drop(independent);
+    closed_with_eof(&server, channel).await;
+    close_shell(&server, &shell, shell_id).await;
+    server.graceful_disconnect().await;
+}
+
+#[tokio::test]
 async fn shared_sftp_idle_timeout_reclaims_channel_while_pty_stays_open() {
     let server = loopback(SftpBehavior::Enabled).await;
     let options = TransportOptions {
@@ -417,8 +506,10 @@ async fn shared_sftp_idle_timeout_reclaims_channel_while_pty_stays_open() {
         ..TransportOptions::default()
     };
     let (shell, transport, shell_id, _socket) = server.connect_with_options(options).await;
+    let diagnostics = transport.diagnostics();
     let channel = open_shared_sftp(&server, &transport).await;
     closed_with_eof(&server, channel).await;
+    assert!(diagnostics.disconnect_summary().is_none());
     echo(&shell, "PTY remains after SFTP expiry", "80x24").await;
     let rebuilt = open_shared_sftp(&server, &transport).await;
     assert_ne!(rebuilt, channel);
@@ -426,6 +517,16 @@ async fn shared_sftp_idle_timeout_reclaims_channel_while_pty_stays_open() {
     close_shell(&server, &shell, shell_id).await;
     closed_with_eof(&server, rebuilt).await;
     server.graceful_disconnect().await;
+    let snapshot = disconnect_snapshot(&diagnostics).await;
+    assert_eq!(snapshot.summary.classification, DisconnectClass::LocalIdle);
+    assert!(!snapshot.summary.saw_tcp_eof);
+    assert!(snapshot.timeline().iter().any(|entry| matches!(
+        entry.event,
+        TimelineEvent::SharedSftp {
+            event: SharedSftpEvent::Evicted(SharedSftpEviction::Idle60s),
+            ..
+        }
+    )));
 }
 
 #[tokio::test]
@@ -454,6 +555,49 @@ async fn last_pty_close_waits_for_the_active_shared_sftp_operation() {
     complete_stalled_sftp(stat, release).await;
     closed_with_eof(&server, channel).await;
     server.graceful_disconnect().await;
+}
+
+async fn last_pty_with_queued_shared_sftp(cancel_queued: bool) {
+    let server = loopback(SftpBehavior::Enabled).await;
+    let options = TransportOptions {
+        max_background_channels: 1,
+        sftp_idle_timeout: TEST_TIMEOUT * 2,
+        ..TransportOptions::default()
+    };
+    let (shell, transport, shell_id, _socket) = server.connect_with_options(options).await;
+    let channel = open_shared_sftp(&server, &transport).await;
+    let (stat, release) = stall_shared_sftp(&server, &transport).await;
+    let mut queued = Box::pin(transport.sftp_stat("/existing"));
+    poll_pending(queued.as_mut()).await;
+
+    close_shell(&server, &shell, shell_id).await;
+    wait_channel_count(&transport, 0).await;
+    complete_stalled_sftp(stat, release).await;
+    // The queued future has registered its intent. Leave it unpolled after
+    // the first operation releases the lock so the actor can check for idle.
+    assert!(
+        timeout(Duration::from_millis(100), transport.wait_closed())
+            .await
+            .is_err()
+    );
+    if cancel_queued {
+        drop(queued);
+    } else {
+        let result = timeout(TEST_TIMEOUT, queued).await.unwrap().unwrap();
+        assert_eq!(result.kind, RemoteFileKind::Dir);
+    }
+    closed_with_eof(&server, channel).await;
+    server.graceful_disconnect().await;
+}
+
+#[tokio::test]
+async fn last_pty_close_waits_for_the_queued_shared_sftp_operation() {
+    last_pty_with_queued_shared_sftp(false).await;
+}
+
+#[tokio::test]
+async fn canceling_the_queued_shared_sftp_operation_reclaims_the_last_transport() {
+    last_pty_with_queued_shared_sftp(true).await;
 }
 
 #[tokio::test]

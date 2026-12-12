@@ -33,9 +33,12 @@ static TABULAR_NUMBERS: LazyLock<FontFeatures> =
 
 pub struct ShellState {
     rail_search: Entity<InputState>,
+    pub(crate) compact: bool,
+    pub(crate) rail_popup: bool,
+    pub(crate) rail_previous_focus: Option<FocusHandle>,
     pub quick: Entity<InputState>,
     collapsed_groups: HashSet<Option<String>>,
-    rail_drag_start: Option<(Pixels, f32)>,
+    pub(crate) rail_drag_start: Option<(Pixels, f32)>,
     pub(crate) tab_scroll: ScrollHandle,
     selected_tab_pane: Option<PaneId>,
     tab_menu: Option<SessionTabMenu>,
@@ -45,7 +48,6 @@ pub struct ShellState {
 }
 
 impl ShellState {
-    #[cfg(all(test, target_os = "windows"))]
     pub(crate) fn rail_search_focus(&self, cx: &gpui_kit::App) -> gpui_kit::FocusHandle {
         self.rail_search.read(cx).focus_handle(cx)
     }
@@ -56,6 +58,9 @@ impl ShellState {
             app.dismiss_session_tab_menu(window, cx);
         });
         Self {
+            compact: false,
+            rail_popup: false,
+            rail_previous_focus: None,
             rail_search: cx.new(|cx| InputState::new(window, cx).placeholder("Search sessions")),
             quick: cx.new(|cx| InputState::new(window, cx).placeholder("user@host -p 22")),
             collapsed_groups: HashSet::new(),
@@ -139,6 +144,35 @@ impl Render for RailDragGhost {
 }
 
 impl AppView {
+    pub(crate) fn next_instance(&self, name: &str) -> usize {
+        self.panes
+            .values()
+            .filter(|pane| pane.profile.name == name)
+            .map(|pane| pane.instance)
+            .max()
+            .unwrap_or(0)
+            + 1
+    }
+
+    fn pane_suffix(&self, id: PaneId) -> Option<String> {
+        let pane = self.panes.get(&id)?;
+        self.panes
+            .iter()
+            .any(|(&other, p)| other != id && p.profile.name == pane.profile.name)
+            .then(|| format!("· {}", pane.instance))
+    }
+
+    pub(crate) fn pane_label(&self, id: PaneId) -> String {
+        let name = self
+            .panes
+            .get(&id)
+            .map_or("SSH", |pane| pane.profile.name.as_str());
+        match self.pane_suffix(id) {
+            Some(suffix) => format!("{name} {suffix}"),
+            None => name.to_owned(),
+        }
+    }
+
     pub(crate) fn session_rail_width(&self) -> f32 {
         self.settings
             .sidebar_width
@@ -154,7 +188,7 @@ impl AppView {
                 self.shell.tab_scroll.scroll_to_item(index);
             }
         }
-        let sidebar_icon = if self.settings.sidebar_visible && !self.focus_mode {
+        let sidebar_icon = if self.rail_visible() {
             IconName::PanelLeftClose
         } else {
             IconName::PanelLeftOpen
@@ -187,8 +221,7 @@ impl AppView {
                                     Tooltip::new("Toggle session rail · Ctrl+B").build(window, cx)
                                 })
                                 .on_click(cx.listener(|app, _, window, cx| {
-                                    app.toggle_sidebar(cx);
-                                    app.focus_workspace(window, cx);
+                                    app.toggle_sidebar(window, cx);
                                 })),
                         ),
                 )
@@ -206,16 +239,27 @@ impl AppView {
                         .track_scroll(&self.shell.tab_scroll)
                         .children(self.tabs.iter().enumerate().map(|(index, tab)| {
                             let source = tab.active;
-                            let label = self
-                                .panes
-                                .get(&tab.active)
-                                .map_or_else(|| "SSH".into(), |pane| pane.profile.name.clone());
-                            let phase = self.panes.get(&tab.active).map(|pane| pane.session.phase);
+                            let pane = &self.panes[&source];
+                            let label = self.pane_label(source);
+                            let phase = Some(pane.session.phase);
+                            let details = format!(
+                                "{label} · {} · {}",
+                                endpoint(&pane.profile, true),
+                                phase_label(phase)
+                            );
+                            let transfer = tab
+                                .root
+                                .panes()
+                                .into_iter()
+                                .find_map(|id| self.pane_transfer(id));
                             let is_active = self.active_tab == Some(index);
                             div()
                                 .id(("tab", tab.active.0))
                                 .role(Role::Tab)
-                                .aria_label(label.clone())
+                                .aria_label(label)
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(details.clone()).build(window, cx)
+                                })
                                 .aria_selected(is_active)
                                 .group("workspace-tab")
                                 .occlude()
@@ -254,7 +298,17 @@ impl AppView {
                                     }),
                                 )
                                 .child(status_dot(phase_color(t, phase)))
-                                .child(div().min_w_0().truncate().child(label))
+                                .child(div().min_w_0().truncate().child(pane.profile.name.clone()))
+                                .when_some(self.pane_suffix(source), |el, suffix| {
+                                    el.child(div().flex_shrink_0().child(suffix))
+                                })
+                                .when_some(transfer, |el, progress| {
+                                    el.child(icon(
+                                        transfer_icon(progress.direction),
+                                        12.,
+                                        t.status_transfer,
+                                    ))
+                                })
                                 .child(
                                     icon_button("close-tab", IconName::Close, t)
                                         .size(px(20.))
@@ -468,7 +522,7 @@ impl AppView {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .child(pane.profile.name.clone()),
+                            .child(self.pane_label(menu.source)),
                     )
                     .when(phase == ConnectionPhase::Disconnected, |el| {
                         el.child(div().flex_shrink_0().child("Offline"))
@@ -663,9 +717,6 @@ impl AppView {
     }
 
     pub fn render_rail(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Div {
-        if !self.settings.sidebar_visible {
-            return div();
-        }
         let t = RsshTokens::new(self.settings.theme);
         let query = self.shell.rail_search.read(cx).value();
         let filtering = !query.trim().is_empty();
@@ -680,6 +731,15 @@ impl AppView {
             }
         }
         let recent = recent_profiles(&self.profiles);
+        let connected: HashSet<_> = self
+            .panes
+            .values()
+            .filter(|pane| pane.session.phase == ConnectionPhase::Connected)
+            .map(|pane| pane.profile.id)
+            .collect();
+        let row = |profile: &SessionProfile| {
+            self.session_row(profile, connected.contains(&profile.id), &mono, t, cx)
+        };
         let mut rows = div().flex().flex_col().gap(px(2.));
         if !filtering && !recent.is_empty() {
             rows = rows.child(
@@ -689,11 +749,7 @@ impl AppView {
                     .flex_col()
                     .gap(px(2.))
                     .child(group_label("Recent", t))
-                    .children(
-                        recent
-                            .into_iter()
-                            .map(|profile| self.session_row(profile, &mono, t, cx)),
-                    ),
+                    .children(recent.into_iter().map(row)),
             );
         }
         if filtering && groups.is_empty() {
@@ -744,13 +800,7 @@ impl AppView {
                             ))
                             .child(group_label(label, t).px_0()),
                     )
-                    .when(!collapsed, |el| {
-                        el.children(
-                            sessions
-                                .into_iter()
-                                .map(|profile| self.session_row(profile, &mono, t, cx)),
-                        )
-                    }),
+                    .when(!collapsed, |el| el.children(sessions.into_iter().map(row))),
             );
         }
 
@@ -886,6 +936,7 @@ impl AppView {
     fn session_row(
         &self,
         profile: &SessionProfile,
+        connected: bool,
         mono: &SharedString,
         t: RsshTokens,
         cx: &Context<Self>,
@@ -941,9 +992,17 @@ impl AppView {
                     .min_w_0()
                     .child(
                         div()
-                            .text_size(px(13.))
-                            .truncate()
-                            .child(profile.name.clone()),
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .text_size(px(13.))
+                                    .truncate()
+                                    .child(profile.name.clone()),
+                            )
+                            .when(connected, |el| el.child(status_dot(t.status_connected))),
                     )
                     .child(
                         div()
@@ -1228,45 +1287,51 @@ impl AppView {
                     .items_center()
                     .gap_2()
                     .flex_shrink_0()
-                    .when_some(self.active_transfer(), |el, (_, transfer)| {
+                    .when_some(self.footer_transfer(), |el, (id, transfer)| {
+                        let name = self.pane_label(id);
+                        let label = transfer_label(transfer.direction);
+                        let task = transfer.id;
+                        let details = format!("{label} · {name} · {}", transfer.file_name);
                         el.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .rounded_full()
-                                .px_2()
+                            capsule("footer-transfer", t)
+                                .role(Role::Button)
+                                .aria_label(format!("Show transfer in {name}"))
+                                .h(px(20.))
+                                .max_w(px(180.))
                                 .bg(t.accent_subtle)
                                 .text_color(t.text_primary)
-                                .child(status_dot(t.status_transfer))
-                                .child(format!(
-                                    "{}{}",
-                                    transfer_label(transfer.direction),
-                                    progress_percent(transfer)
-                                )),
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(details.clone()).build(window, cx)
+                                })
+                                .on_click(cx.listener(move |app, _, window, cx| {
+                                    if app.pane_transfer(id).is_some_and(|p| p.id == task) {
+                                        app.select_pane(id, window, cx);
+                                    }
+                                }))
+                                .child(icon(
+                                    transfer_icon(transfer.direction),
+                                    12.,
+                                    t.status_transfer,
+                                ))
+                                .child(div().min_w_0().truncate().child(name))
+                                .child(div().flex_shrink_0().child(progress_percent(transfer))),
                         )
                     })
                     .when_some(pane, |el, pane| {
                         let (cols, rows) = pane.session.terminal.lock().grid_size();
                         el.child(format!("{cols}×{rows}"))
                     })
-                    .child(
-                        capsule("footer-download", t)
-                            .h(px(20.))
-                            .child(icon(IconName::ArrowDown, 12., t.text_secondary))
-                            .child("Download folder")
-                            .on_click(cx.listener(|app, _, window, cx| {
-                                if app.active_pane().is_some_and(|id| {
-                                    app.panes[&id].session.phase == ConnectionPhase::Connected
-                                }) {
-                                    app.manual_download(window, cx);
-                                } else {
-                                    app.open_settings(window, cx);
-                                }
-                            })),
-                    )
                     .when(phase == Some(ConnectionPhase::Connected), |el| {
                         el.child(
+                            capsule("footer-download", t)
+                                .h(px(20.))
+                                .child(icon(IconName::ArrowDown, 12., t.text_secondary))
+                                .child("Download (sz)")
+                                .on_click(cx.listener(|app, _, window, cx| {
+                                    app.manual_download(window, cx);
+                                })),
+                        )
+                        .child(
                             capsule("footer-upload", t)
                                 .h(px(20.))
                                 .child(icon(IconName::ArrowUp, 12., t.text_secondary))
@@ -1279,7 +1344,11 @@ impl AppView {
             )
     }
 
-    pub fn render_transfer_overlays(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Div {
+    pub fn render_transfer_overlays(
+        &mut self,
+        available_width: f32,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let t = RsshTokens::new(self.settings.theme);
         let next_fill = self.active_transfer().map(|(_, progress)| {
             let to = progress_fraction(progress);
@@ -1298,13 +1367,13 @@ impl AppView {
             }
         });
         self.shell.hud_fill = next_fill;
+        let show_hud = self.modal.is_none() && self.palette.is_none() && !self.shell.rail_popup;
 
         div()
             .absolute()
-            .right(px(12.))
+            .left(px((available_width - 372.).max(12.)))
             .bottom(px(38.))
-            .w(px(360.))
-            .max_w_full()
+            .w(px((available_width - 24.).clamp(0., 360.)))
             .flex()
             .flex_col()
             .gap_2()
@@ -1363,23 +1432,34 @@ impl AppView {
                 )
             })
             .when_some(
-                self.active_transfer().zip(next_fill),
+                self.active_transfer().zip(next_fill).filter(|_| show_hud),
                 |el, ((id, transfer), fill)| el.child(self.transfer_hud(id, transfer, fill, t, cx)),
             )
     }
 
-    pub(crate) fn active_transfer(&self) -> Option<(PaneId, &TransferProgress)> {
-        let find = |id| {
-            let p = self.panes.get(&id)?.session.transfer.as_ref()?;
-            active_status(&p.status).then_some((id, p))
-        };
-        self.active_pane().and_then(find).or_else(|| {
-            self.panes
-                .keys()
-                .copied()
-                .filter_map(find)
-                .min_by_key(|(_, p)| p.id.0)
-        })
+    fn pane_transfer(&self, id: PaneId) -> Option<&TransferProgress> {
+        self.panes
+            .get(&id)?
+            .session
+            .transfer
+            .as_ref()
+            .filter(|p| active_status(&p.status))
+    }
+
+    fn active_transfer(&self) -> Option<(PaneId, &TransferProgress)> {
+        let id = self.active_pane()?;
+        Some((id, self.pane_transfer(id)?))
+    }
+
+    // The foreground task already has a HUD. Repeated clicks visit the other
+    // transfers in stable pane order, including inactive splits in the same tab.
+    fn footer_transfer(&self) -> Option<(PaneId, &TransferProgress)> {
+        let active = self.active_pane()?;
+        self.panes
+            .keys()
+            .copied()
+            .filter_map(|id| Some((id, self.pane_transfer(id)?)))
+            .min_by_key(|(id, _)| (*id == active, id.0 <= active.0, id.0))
     }
 
     fn transfer_hud(
@@ -1407,6 +1487,8 @@ impl AppView {
         );
         div()
             .id(("transfer-hud", transfer.id.0))
+            .role(Role::Status)
+            .aria_label(format!("Transfer in {}", self.pane_label(id)))
             .occlude()
             .flex()
             .flex_col()
@@ -1428,11 +1510,14 @@ impl AppView {
                             .font_weight(FontWeight::MEDIUM)
                             .child(transfer_label(transfer.direction)),
                     )
-                    .child(
-                        capsule("cancel-transfer", t).child("Cancel").on_click(
-                            cx.listener(move |app, _, _, cx| app.cancel_transfer(id, cx)),
-                        ),
-                    ),
+                    .child(capsule("cancel-transfer", t).child("Cancel").on_click({
+                        let task = transfer.id;
+                        cx.listener(move |app, _, _, cx| {
+                            if app.pane_transfer(id).is_some_and(|p| p.id == task) {
+                                app.cancel_transfer(id, cx);
+                            }
+                        })
+                    })),
             )
             .child(
                 div()
@@ -1564,7 +1649,7 @@ pub fn phase_label(phase: Option<ConnectionPhase>) -> &'static str {
     }
 }
 
-fn endpoint(profile: &SessionProfile, port: bool) -> String {
+pub(crate) fn endpoint(profile: &SessionProfile, port: bool) -> String {
     let host = if port && profile.host.contains(':') {
         format!("[{}]", profile.host)
     } else {
@@ -1595,7 +1680,7 @@ pub(crate) fn profile_color(tag: &str) -> Option<Hsla> {
     Some(rgb(color).into())
 }
 
-fn recent_profiles<'a>(
+pub(crate) fn recent_profiles<'a>(
     profiles: impl IntoIterator<Item = &'a SessionProfile>,
 ) -> Vec<&'a SessionProfile> {
     let mut recent: Vec<_> = profiles
@@ -1632,6 +1717,13 @@ pub(crate) fn fuzzy_match(query: &str, fields: &[&str]) -> bool {
             term.chars().all(|ch| candidate.any(|value| value == ch))
         })
     })
+}
+
+fn transfer_icon(direction: TransferDirection) -> IconName {
+    match direction {
+        TransferDirection::Upload => IconName::ArrowUp,
+        TransferDirection::Download => IconName::ArrowDown,
+    }
 }
 
 fn transfer_label(direction: TransferDirection) -> &'static str {

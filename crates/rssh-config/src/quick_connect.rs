@@ -109,10 +109,11 @@ fn parse_port(port: &str) -> Result<u16, ConfigError> {
 }
 
 fn valid_username(username: &str) -> bool {
-    !username.is_empty()
+    // A gateway can route a login using slash-separated user, server and account names.
+    username.split('/').all(|part| !part.is_empty())
         && !username
             .chars()
-            .any(|ch| ch.is_control() || ch.is_whitespace() || matches!(ch, '@' | '/' | ':'))
+            .any(|ch| ch.is_control() || ch.is_whitespace() || matches!(ch, '@' | ':'))
 }
 
 pub(crate) fn local_username() -> String {
@@ -157,6 +158,41 @@ mod tests {
     }
 
     #[test]
+    fn preserves_gateway_login_names() {
+        for (input, username, host, port) in [
+            (
+                "user/server/account@bastion",
+                "user/server/account",
+                "bastion",
+                22,
+            ),
+            (
+                "user/server/account@bastion:2222",
+                "user/server/account",
+                "bastion",
+                2222,
+            ),
+            (
+                "ssh user/10.0.0.1/root@bastion -p 2222",
+                "user/10.0.0.1/root",
+                "bastion",
+                2222,
+            ),
+            (
+                "user/server/account@[2001:db8::1]:2200",
+                "user/server/account",
+                "2001:db8::1",
+                2200,
+            ),
+        ] {
+            let target = parse_quick_connect(input).unwrap();
+            assert_eq!(target.username, username);
+            assert_eq!(target.host, host);
+            assert_eq!(target.port, port);
+        }
+    }
+
+    #[test]
     fn accepts_ipv6_destinations() {
         let target = parse_quick_connect("root@[2001:db8::1]:2200").unwrap();
         assert_eq!(target.host, "2001:db8::1");
@@ -169,6 +205,14 @@ mod tests {
         for input in [
             "",
             "@host",
+            "/user@host",
+            "user/@host",
+            "user//server@host",
+            "user/name:pass@host",
+            "user/a b@host",
+            "user/a\u{7f}b@host",
+            "user/a@b@host",
+            "ssh://user@host",
             "user@",
             "user@host@other",
             "user@host:",

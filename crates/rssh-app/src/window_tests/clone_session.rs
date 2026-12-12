@@ -504,7 +504,7 @@ fn keyboard_palette_and_footer_follow_shared_channels() {
                         }
                     })
                 });
-                let items = ui.tab_menu("Primary session").await;
+                let items = ui.tab_menu("Primary session · 1").await;
                 assert!(items.iter().all(|item| item.enabled));
                 ui.key("escape");
                 ui.hidden("Clone into Split Right").await;
@@ -570,6 +570,88 @@ fn keyboard_palette_and_footer_follow_shared_channels() {
                 ui.key("ctrl-w");
                 ui.key("ctrl-w");
             }
+        },
+    );
+}
+
+#[test]
+fn pane_disconnect_diagnostics_survive_event_order_and_reconnect() {
+    use crate::session_manager::SessionEvent;
+
+    run_window(
+        concat!(
+            module_path!(),
+            "::pane_disconnect_diagnostics_survive_event_order_and_reconnect"
+        ),
+        async |ui| {
+            let server = server::Server::start(2);
+            let source = ui.start(server.profile("Disconnect diagnostics"));
+            ui.connected(source).await;
+            ui.key("ctrl-shift-d");
+            let clone = ui.active();
+            ui.connected(clone).await;
+
+            let (generation, transport_id) = ui.update(|view, window, cx| {
+                view.update(cx, |app, cx| {
+                    let generation = app.panes[&source].generation;
+                    let transport_id = app.panes[&source].session.transport().unwrap().id();
+                    for (id, reason, phase_first) in [
+                        (source, "SSH transport closed: early eof", true),
+                        (clone, "Remote disconnected", false),
+                    ] {
+                        let generation = app.panes[&id].generation;
+                        app.session_event(
+                            id,
+                            generation,
+                            SessionEvent::Error("earlier nonfatal error".into()),
+                            window,
+                            cx,
+                        );
+                        let phase = SessionEvent::Phase(ConnectionPhase::Disconnected);
+                        let disconnect = SessionEvent::Disconnected(reason.into());
+                        let (first, second) = if phase_first {
+                            (phase, disconnect)
+                        } else {
+                            (disconnect, phase)
+                        };
+                        app.session_event(id, generation, first, window, cx);
+                        let pane = &app.panes[&id].session;
+                        assert_eq!(pane.phase, ConnectionPhase::Disconnected);
+                        assert!(pane.transport().is_none());
+                        assert_eq!(pane.transport_diagnostics().unwrap().id(), transport_id);
+                        assert_eq!(pane.disconnect_reason(), (!phase_first).then_some(reason));
+
+                        app.session_event(id, generation, second, window, cx);
+                        let pane = &app.panes[&id].session;
+                        assert_eq!(pane.last_error.as_deref(), Some("earlier nonfatal error"));
+                        assert_eq!(pane.disconnect_reason(), Some(reason));
+                        assert_eq!(pane.transport_diagnostics().unwrap().id(), transport_id);
+                    }
+                    assert!(app.transport_channels.is_empty());
+                    app.reconnect(source, window, cx);
+                    (generation, transport_id)
+                })
+            });
+            ui.connected(source).await;
+            ui.update(|view, window, cx| {
+                view.update(cx, |app, cx| {
+                    app.session_event(
+                        source,
+                        generation,
+                        SessionEvent::Disconnected("stale disconnect".into()),
+                        window,
+                        cx,
+                    );
+                    let pane = &app.panes[&source];
+                    assert_ne!(pane.generation, generation);
+                    assert_eq!(pane.session.phase, ConnectionPhase::Connected);
+                    assert!(pane.session.disconnect_reason().is_none());
+                    assert_ne!(
+                        pane.session.transport_diagnostics().unwrap().id(),
+                        transport_id
+                    );
+                })
+            });
         },
     );
 }

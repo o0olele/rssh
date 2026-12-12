@@ -1,12 +1,16 @@
 mod mcp_tools;
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use agent_client_protocol::v1::schema as acp;
 use parking_lot::Mutex;
+use rssh_config::diagnostics::{
+    self, AgentDiagnosticEvent, AgentDiagnosticSource, AgentDiagnosticStatus, DiagnosticEvent,
+};
 use rssh_ssh::{
     ExecChannel, ExecOptions, ExecResult, RemoteTextFile, RemoteWriteResult, SshError, SshTransport,
 };
@@ -18,12 +22,39 @@ use crate::{AcpError, TerminalBridge};
 
 const FILE_LIMIT: usize = 1024 * 1024;
 const WRITE_LIMIT: usize = 4 * 1024 * 1024;
+pub(crate) const TRANSPORT_REPLY_GRACE: Duration = Duration::from_millis(500);
+
+#[derive(Clone, Copy)]
+pub(crate) struct RunDiagnostics {
+    pub(crate) transport_id: u64,
+    pub(crate) pane_generation: u64,
+    pub(crate) agent_run_id: u64,
+}
+
+impl RunDiagnostics {
+    fn event(
+        self,
+        source: AgentDiagnosticSource,
+        status: AgentDiagnosticStatus,
+        transport_elapsed_ms: u64,
+    ) -> DiagnosticEvent {
+        DiagnosticEvent::Agent(AgentDiagnosticEvent {
+            transport_id: self.transport_id,
+            transport_elapsed_ms: Some(transport_elapsed_ms),
+            pane_generation: self.pane_generation,
+            agent_run_id: self.agent_run_id,
+            source,
+            status,
+        })
+    }
+}
 
 pub(crate) struct Bridge {
     pub(crate) policy: Policy,
     transport: SshTransport,
     terminal_bridge: Arc<dyn TerminalBridge>,
     terminals: Mutex<HashMap<acp::TerminalId, ManagedTerminal>>,
+    diagnostics: Option<RunDiagnostics>,
 }
 
 struct ManagedTerminal {
@@ -36,12 +67,14 @@ impl Bridge {
         policy: Policy,
         transport: SshTransport,
         terminal_bridge: Arc<dyn TerminalBridge>,
+        diagnostics: Option<RunDiagnostics>,
     ) -> Self {
         Self {
             policy,
             transport,
             terminal_bridge,
             terminals: Mutex::new(HashMap::new()),
+            diagnostics,
         }
     }
 
@@ -50,8 +83,56 @@ impl Bridge {
     }
 
     pub(crate) fn invalidate(&self) {
-        self.policy.invalidate();
+        self.invalidate_with_transport_status(
+            self.transport.diagnostics().disconnect_summary().is_some(),
+        );
+    }
+
+    pub(crate) async fn wait_transport_close(&self) {
+        self.transport.wait_closed().await;
+        self.invalidate_with_transport_status(true);
+    }
+
+    fn invalidate_with_transport_status(&self, transport_closed: bool) {
+        self.policy.invalidate(transport_closed, || {
+            self.record_transport_closed(AgentDiagnosticSource::Bridge);
+        });
         self.terminals.lock().clear();
+    }
+
+    pub(crate) fn record_transport_closed(&self, source: AgentDiagnosticSource) {
+        self.record_event(source, AgentDiagnosticStatus::TransportClosed);
+    }
+
+    fn record_event(&self, source: AgentDiagnosticSource, status: AgentDiagnosticStatus) {
+        if let Some(diagnostics) = self.diagnostics {
+            diagnostics::record(diagnostics.event(
+                source,
+                status,
+                self.transport.diagnostics().elapsed_ms(),
+            ));
+        }
+    }
+
+    fn tool_diagnostics(&self) -> ToolDiagnosticGuard<impl Fn(AgentDiagnosticStatus) + '_> {
+        ToolDiagnosticGuard::start(|status| {
+            self.record_event(AgentDiagnosticSource::Bridge, status)
+        })
+    }
+
+    async fn run_tool<T>(
+        &self,
+        turn: &Turn,
+        operation: impl Future<Output = Result<T, AcpError>>,
+    ) -> Result<T, AcpError> {
+        let result = self
+            .policy
+            .run(turn, async {
+                let _tool = self.tool_diagnostics();
+                operation.await
+            })
+            .await;
+        self.complete(turn, result)
     }
 
     pub(crate) fn cancel_turn(&self) -> Result<(), AcpError> {
@@ -64,8 +145,10 @@ impl Bridge {
 
     fn complete<T>(&self, turn: &Turn, result: Result<T, AcpError>) -> Result<T, AcpError> {
         if matches!(&result, Err(AcpError::Ssh(SshError::TransportClosed(_)))) {
-            self.invalidate();
-            return result;
+            self.invalidate_with_transport_status(true);
+        }
+        if self.policy.closed_transport_for(turn) {
+            return Err(AcpError::TransportClosed);
         }
         self.policy.with_turn(turn, || result)
     }
@@ -100,16 +183,13 @@ impl Bridge {
         }
         self.approve(turn, Operation::ReadFile, tool, format!("Read {path}"))
             .await?;
-        let result = self
-            .policy
-            .run(turn, async {
-                Ok(self
-                    .transport
-                    .sftp_read_text_file(path, line, limit, bytes)
-                    .await?)
-            })
-            .await;
-        self.complete(turn, result)
+        self.run_tool(turn, async {
+            Ok(self
+                .transport
+                .sftp_read_text_file(path, line, limit, bytes)
+                .await?)
+        })
+        .await
     }
 
     async fn write_file(
@@ -142,16 +222,13 @@ impl Bridge {
             ),
         )
         .await?;
-        let result = self
-            .policy
-            .run(turn, async {
-                Ok(self
-                    .transport
-                    .sftp_write_text_file(path, content, create_parent_dirs)
-                    .await?)
-            })
-            .await;
-        self.complete(turn, result)
+        self.run_tool(turn, async {
+            Ok(self
+                .transport
+                .sftp_write_text_file(path, content, create_parent_dirs)
+                .await?)
+        })
+        .await
     }
 
     pub(crate) async fn native_call(
@@ -203,8 +280,7 @@ impl Bridge {
                     serde_json::from_value(params).map_err(invalid_params)?;
                 let terminal = self.terminal(turn, &req.terminal_id)?;
                 let result = self
-                    .policy
-                    .run(turn, async {
+                    .run_tool(turn, async {
                         let exit = tokio::time::timeout(Duration::ZERO, terminal.wait_for_exit())
                             .await
                             .ok()
@@ -213,29 +289,25 @@ impl Bridge {
                         Ok(TerminalOutputResponse::new(output.text, output.truncated)
                             .exit_status(exit.map(terminal_exit)))
                     })
-                    .await;
-                Ok(serde_json::to_value(self.complete(turn, result)?)?)
+                    .await?;
+                Ok(serde_json::to_value(result)?)
             }
             "terminal/wait_for_exit" => {
                 let req: WaitForTerminalExitRequest =
                     serde_json::from_value(params).map_err(invalid_params)?;
                 let terminal = self.terminal(turn, &req.terminal_id)?;
-                let result = self
-                    .policy
-                    .run(turn, async { Ok(terminal.wait_for_exit().await?) })
-                    .await;
-                let exit = terminal_exit(self.complete(turn, result)?);
+                let exit = self
+                    .run_tool(turn, async { Ok(terminal.wait_for_exit().await?) })
+                    .await?;
+                let exit = terminal_exit(exit);
                 Ok(json!({"exitCode": exit.exit_code, "signal": exit.signal}))
             }
             "terminal/kill" => {
                 let req: KillTerminalRequest =
                     serde_json::from_value(params).map_err(invalid_params)?;
                 let terminal = self.terminal(turn, &req.terminal_id)?;
-                let result = self
-                    .policy
-                    .run(turn, async { Ok(terminal.kill().await?) })
-                    .await;
-                self.complete(turn, result)?;
+                self.run_tool(turn, async { Ok(terminal.kill().await?) })
+                    .await?;
                 Ok(json!({}))
             }
             "terminal/release" => {
@@ -247,11 +319,8 @@ impl Bridge {
                         .remove(&req.terminal_id)
                         .ok_or(AcpError::UnknownTerminal)
                 })?;
-                let result = self
-                    .policy
-                    .run(turn, async { Ok(terminal.channel.kill().await?) })
-                    .await;
-                self.complete(turn, result)?;
+                self.run_tool(turn, async { Ok(terminal.channel.kill().await?) })
+                    .await?;
                 Ok(json!({}))
             }
             _ => Err(agent_client_protocol::Error::method_not_found()),
@@ -323,13 +392,11 @@ impl Bridge {
                 Ok(())
             }
         })?;
-        let result = self
-            .policy
-            .run(turn, async {
+        let terminal = self
+            .run_tool(turn, async {
                 Ok(self.transport.open_exec(command, options).await?)
             })
-            .await;
-        let terminal = self.complete(turn, result)?;
+            .await?;
         let id = acp::TerminalId::new(Uuid::new_v4().to_string());
         self.policy.with_turn(turn, || {
             let mut terminals = self.terminals.lock();
@@ -400,6 +467,21 @@ impl Bridge {
     }
 }
 
+struct ToolDiagnosticGuard<F: Fn(AgentDiagnosticStatus)>(F);
+
+impl<F: Fn(AgentDiagnosticStatus)> ToolDiagnosticGuard<F> {
+    fn start(report: F) -> Self {
+        report(AgentDiagnosticStatus::RunningTool);
+        Self(report)
+    }
+}
+
+impl<F: Fn(AgentDiagnosticStatus)> Drop for ToolDiagnosticGuard<F> {
+    fn drop(&mut self) {
+        (self.0)(AgentDiagnosticStatus::ToolFinished);
+    }
+}
+
 fn terminal_exit(result: ExecResult) -> acp::TerminalExitStatus {
     acp::TerminalExitStatus::new()
         .exit_code(result.exit_status)
@@ -455,4 +537,83 @@ fn shell_word(value: &str) -> String {
         return value.to_owned();
     }
     format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bridge_reports_tool_start_and_finish_even_when_execution_is_dropped() {
+        use std::cell::RefCell;
+        use std::task::{Context, Poll, Waker};
+
+        for cancelled in [false, true] {
+            let phases = RefCell::new(Vec::new());
+            let (complete, resume) = tokio::sync::oneshot::channel();
+            let mut execution = Box::pin(async {
+                let _tool = ToolDiagnosticGuard::start(|status| phases.borrow_mut().push(status));
+                resume.await.unwrap()
+            });
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(phases.borrow().is_empty());
+            assert!(execution.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(*phases.borrow(), [AgentDiagnosticStatus::RunningTool]);
+            if !cancelled {
+                complete.send(17).unwrap();
+                assert_eq!(execution.as_mut().poll(&mut cx), Poll::Ready(17));
+            }
+            drop(execution);
+            assert_eq!(
+                *phases.borrow(),
+                [
+                    AgentDiagnosticStatus::RunningTool,
+                    AgentDiagnosticStatus::ToolFinished,
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn disconnect_events_serialize_only_whitelisted_correlation_and_status_fields() {
+        let diagnostics = RunDiagnostics {
+            transport_id: 19,
+            pane_generation: 3,
+            agent_run_id: 27,
+        };
+        for (source, name) in [
+            (AgentDiagnosticSource::Bridge, "bridge"),
+            (AgentDiagnosticSource::Mcp, "mcp"),
+            (AgentDiagnosticSource::NativeAcp, "native_acp"),
+        ] {
+            let event = serde_json::to_value(diagnostics.event(
+                source,
+                AgentDiagnosticStatus::TransportClosed,
+                42,
+            ))
+            .unwrap();
+            assert_eq!(
+                event,
+                json!({
+                    "event_type": "agent",
+                    "transport_id": 19,
+                    "transport_elapsed_ms": 42,
+                    "pane_generation": 3,
+                    "agent_run_id": 27,
+                    "source": name,
+                    "status": "transport_closed"
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn open_cleanup_saturation_has_a_fixed_error_message() {
+        let saturated = AcpError::from(SshError::OpenCleanupSaturated);
+        let message = "SSH channel open cleanup is full";
+        assert_eq!(saturated.to_string(), message);
+        let response = agent_client_protocol::Error::from(saturated);
+        assert_eq!(response.message, message);
+        assert!(response.data.is_none());
+    }
 }

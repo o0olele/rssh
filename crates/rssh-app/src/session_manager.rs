@@ -12,7 +12,8 @@ use parking_lot::Mutex;
 use rssh_config::AppSettings;
 use rssh_ssh::{
     ChannelOpenFailure, ConnectionPhase, HostKeyChallenge, KeyboardInteractiveChallenge,
-    SshCommand, SshConnectConfig, SshEvent, SshSessionHandle, SshTransport, spawn_ssh_session,
+    SshCommand, SshConnectConfig, SshEvent, SshSessionHandle, SshTransport, TransportDiagnostics,
+    spawn_ssh_session,
 };
 use rssh_terminal::TerminalEngine;
 use rssh_zmodem::{
@@ -103,6 +104,8 @@ pub struct PaneSession {
     pub exit_status: Option<u32>,
     pub transfer: Option<TransferProgress>,
     transport: Option<SshTransport>,
+    transport_diagnostics: Option<TransportDiagnostics>,
+    disconnect_reason: Option<String>,
     input: PaneInput,
     download: watch::Sender<DownloadDefaults>,
     shutdown: CancellationToken,
@@ -129,6 +132,8 @@ impl PaneSession {
             exit_status: None,
             transfer: None,
             transport: None,
+            transport_diagnostics: None,
+            disconnect_reason: None,
             input: PaneInput {
                 commands,
                 grid,
@@ -224,6 +229,8 @@ impl PaneSession {
                 exit_status: None,
                 transfer: None,
                 transport: None,
+                transport_diagnostics: None,
+                disconnect_reason: None,
                 input: PaneInput {
                     commands,
                     grid,
@@ -250,10 +257,21 @@ impl PaneSession {
             .filter(|_| self.phase == ConnectionPhase::Connected)
     }
 
+    /// The transport's diagnostic handle remains available after the pane disconnects.
+    pub fn transport_diagnostics(&self) -> Option<&TransportDiagnostics> {
+        self.transport_diagnostics.as_ref()
+    }
+
+    /// Terminal display text. The transport handle provides the sanitized summary.
+    pub fn disconnect_reason(&self) -> Option<&str> {
+        self.disconnect_reason.as_deref()
+    }
+
     pub fn update(&mut self, event: &SessionEvent) {
         match event {
             SessionEvent::Phase(phase) => self.set_phase(*phase),
             SessionEvent::Connected(transport) => {
+                self.transport_diagnostics = Some(transport.diagnostics());
                 self.transport = Some(transport.clone());
                 self.set_phase(ConnectionPhase::Connected);
             }
@@ -264,10 +282,8 @@ impl PaneSession {
             SessionEvent::Error(error) => self.last_error = Some(error.clone()),
             SessionEvent::ExitStatus(status) => self.exit_status = Some(*status),
             SessionEvent::Disconnected(reason) => {
-                self.phase = ConnectionPhase::Disconnected;
-                self.last_error.get_or_insert_with(|| reason.clone());
-                self.transfer = None;
-                self.transport = None;
+                self.disconnect_reason = Some(reason.clone());
+                self.set_phase(ConnectionPhase::Disconnected);
             }
             SessionEvent::TransferProgress(progress)
                 if self.phase != ConnectionPhase::Disconnected =>
@@ -283,6 +299,10 @@ impl PaneSession {
         self.phase = phase;
         if self.steps.last() != Some(&phase) {
             self.steps.push(phase);
+        }
+        if phase == ConnectionPhase::Disconnected {
+            self.transfer = None;
+            self.transport = None;
         }
     }
 

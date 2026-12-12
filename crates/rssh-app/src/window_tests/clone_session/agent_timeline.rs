@@ -4,13 +4,86 @@ use gpui_kit::{
     PlatformInput, base::TextSelection, point, px,
 };
 use rssh_acp::{SessionBinding, TargetBinding};
+use windows::Win32::UI::Accessibility::{
+    ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded,
+};
 
-use super::{TestWindow, attach_terminal, run_window};
+use super::{TestWindow, attach_terminal, run_window, server};
 use crate::{
-    agent_session::{AgentEntry, StageStatus},
-    session_manager::PaneSession,
+    agent_session::{AgentEntry, AgentSession, StageStatus},
+    session_manager::{PaneSession, SessionEvent},
     window_tests::clipboard_station,
 };
+
+#[test]
+fn agent_diagnostics_stay_hidden_until_activity_or_disconnect() {
+    run_window(
+        concat!(
+            module_path!(),
+            "::agent_diagnostics_stay_hidden_until_activity_or_disconnect"
+        ),
+        async |ui| {
+            let server = server::Server::start(1);
+            ui.update(|view, window, cx| {
+                view.update(cx, |app, cx| app.toggle_agent_drawer(window, cx))
+            });
+            let pane = ui.start(server.profile("Agent diagnostics"));
+            ui.connected(pane).await;
+            ui.hidden("Diagnostics").await;
+
+            let activities: [fn(&mut AgentSession); 3] = [
+                |agent| {
+                    agent
+                        .entries
+                        .push(AgentEntry::Message("Agent activity".into()));
+                },
+                |agent| agent.stderr.push_str("Mock stderr"),
+                |agent| agent.errors.push("Mock error".into()),
+            ];
+            for inject in activities {
+                ui.update(|view, _, cx| {
+                    view.update(cx, |app, cx| {
+                        inject(&mut app.agent);
+                        cx.notify();
+                    })
+                });
+                let button = ui.control("Diagnostics").await;
+                assert_eq!(button.expanded, Some(ExpandCollapseState_Collapsed));
+                ui.update(|view, _, cx| {
+                    view.update(cx, |app, cx| {
+                        app.agent.entries.clear();
+                        app.agent.stderr.clear();
+                        app.agent.errors.clear();
+                        cx.notify();
+                    })
+                });
+                ui.hidden("Diagnostics").await;
+            }
+
+            ui.update(|view, window, cx| {
+                view.update(cx, |app, cx| {
+                    let generation = app.panes[&pane].generation;
+                    app.session_event(
+                        pane,
+                        generation,
+                        SessionEvent::Disconnected("Fixture transport closed".into()),
+                        window,
+                        cx,
+                    );
+                })
+            });
+            let button = ui.control("Diagnostics").await;
+            assert_eq!(button.expanded, Some(ExpandCollapseState_Collapsed));
+            ui.hidden("Copy transport diagnostics").await;
+            ui.click_control(&button, MouseButton::Left);
+            assert_eq!(
+                ui.control("Diagnostics").await.expanded,
+                Some(ExpandCollapseState_Expanded)
+            );
+            ui.control("Copy transport diagnostics").await;
+        },
+    );
+}
 
 #[test]
 fn agent_timeline_copies_text_without_sending_input_or_cancelling_transfer() {

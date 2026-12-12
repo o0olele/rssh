@@ -1,11 +1,15 @@
 use std::fmt;
+use std::future::pending;
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as SyncMutex, Weak};
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::{Buf as _, Bytes};
+use futures_util::FutureExt as _;
+use rssh_config::diagnostics::{ChannelKind, SharedSftpEvent, SharedSftpEviction};
 use russh::{Channel, ChannelMsg, ChannelReadHalf, ChannelWriteHalf, client};
 use russh_sftp::client::RawSftpSession;
 use russh_sftp::client::error::Error as SftpError;
@@ -16,8 +20,9 @@ use tokio::sync::{Mutex, MutexGuard, Notify, mpsc, oneshot, watch};
 use tokio::time::{Instant, timeout, timeout_at};
 
 use super::{
-    SHUTDOWN_TIMEOUT, SshError, SshTransport, TransportId,
-    transport::{TRANSPORT_CLOSED, resolve_transport_error, wait_for_disconnect},
+    SshError, SshTransport, TransportId,
+    diagnostics::TransportTimeline,
+    transport::{TRANSPORT_CLOSED, close_channel, resolve_transport_error, wait_for_disconnect},
 };
 
 const SUBSYSTEM: &str = "sftp";
@@ -27,6 +32,7 @@ const FILE_CHUNK: usize = 32 * 1024;
 const DATA_PACKET_OVERHEAD: usize = 13;
 const WRITE_PACKET_OVERHEAD: usize = 25;
 const INBOUND_PACKETS: usize = 128;
+const INBOUND_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 pub(super) const OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const DEFAULT_SFTP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -85,8 +91,9 @@ pub struct RemoteFileStat {
 /// hitting a timeout, or dropping this handle closes its SFTP channel.
 pub struct RemoteFs {
     client: Mutex<SftpClient>,
-    close: watch::Sender<bool>,
+    close: watch::Sender<Option<SharedSftpEviction>>,
     ended: watch::Receiver<Option<SshError>>,
+    peer_closed: Arc<AtomicBool>,
     operation_timeout: Duration,
 }
 
@@ -200,25 +207,57 @@ impl RemoteFs {
             error = wait_for_end(&mut ended) => return Err(error),
             client = self.client.lock() => client,
         };
-        if *self.close.borrow() {
-            return Err(SshError::ChannelClosed {
-                operation: CHANNEL_OPERATION,
-            });
+        if self.close.borrow().is_some() || self.peer_closed.load(Ordering::Acquire) {
+            return Err(channel_closed());
         }
         let mut cancel = CancelOnDrop(Some(&self.close));
-        let result = tokio::select! {
-            biased;
-            error = wait_for_end(&mut ended) => Err(error),
-            result = timeout(self.operation_timeout, operation(&mut client)) => match result {
+        let operation = async {
+            match timeout(self.operation_timeout, operation(&mut client)).await {
                 Err(_) | Ok(Err(SshError::Sftp(SftpError::Timeout))) => {
                     Err(SshError::Timeout { operation: name })
                 }
                 Ok(result) => result,
-            },
+            }
         };
-        if !matches!(result, Err(SshError::Timeout { .. })) {
-            cancel.0 = None;
+        tokio::pin!(operation);
+        let result = tokio::select! {
+            biased;
+            result = &mut operation => result,
+            error = wait_for_end(&mut ended) => {
+                // The decoder can deliver the final reply between the operation
+                // poll above and observing ordinary EOF. Give the reply one
+                // poll even if the watch receiver used the last Tokio budget.
+                if matches!(error, SshError::ChannelClosed { .. })
+                    && let Some(result) = tokio::task::unconstrained(operation.as_mut()).now_or_never()
+                {
+                    result
+                } else {
+                    Err(error)
+                }
+            }
+        };
+        let termination = ended.borrow().clone().or_else(|| {
+            self.peer_closed
+                .load(Ordering::Acquire)
+                .then(channel_closed)
+        });
+        let result = match (termination, result) {
+            (Some(error @ SshError::ChannelClosed { .. }), Err(operation_error))
+                if matches!(
+                    operation_error,
+                    SshError::Timeout { .. }
+                        | SshError::Sftp(SftpError::IO(_) | SftpError::UnexpectedBehavior(_))
+                ) =>
+            {
+                Err(error)
+            }
+            (Some(SshError::ChannelClosed { .. }) | None, result) => result,
+            (Some(error), _) => Err(error),
+        };
+        if matches!(result, Err(SshError::Timeout { .. })) {
+            self.close.send_replace(Some(SharedSftpEviction::Timeout));
         }
+        cancel.0 = None;
         result
     }
 }
@@ -276,6 +315,7 @@ impl SshTransport {
 #[derive(Debug)]
 pub(super) struct SharedSftp {
     transport_id: TransportId,
+    timeline: Arc<TransportTimeline>,
     operations: Mutex<()>,
     cache: SyncMutex<SharedSftpCache>,
     idle_timeout: Duration,
@@ -309,11 +349,13 @@ struct CachedSftp {
 impl SharedSftp {
     pub(super) fn new(
         transport_id: TransportId,
+        timeline: Arc<TransportTimeline>,
         idle_timeout: Duration,
         operation_timeout: Duration,
     ) -> Self {
         Self {
             transport_id,
+            timeline,
             operations: Mutex::new(()),
             cache: SyncMutex::default(),
             idle_timeout,
@@ -339,14 +381,18 @@ impl SharedSftp {
     }
 
     pub(super) fn evict_if_idle(&self) -> bool {
-        self.evict_idle(false)
+        self.evict_idle(SharedSftpEviction::PermitYield)
+    }
+
+    pub(super) fn evict_for_transport_idle(&self) {
+        self.evict_idle(SharedSftpEviction::ChannelClosed);
     }
 
     pub(super) fn evict_expired(&self) {
-        self.evict_idle(true);
+        self.evict_idle(SharedSftpEviction::Idle60s);
     }
 
-    fn evict_idle(&self, expired_only: bool) -> bool {
+    fn evict_idle(&self, reason: SharedSftpEviction) -> bool {
         let session = {
             let mut cache = self.cache.lock().unwrap();
             if cache.busy {
@@ -355,7 +401,9 @@ impl SharedSftp {
             let Some(session) = cache.session.as_ref() else {
                 return false;
             };
-            if expired_only && session.last_used.elapsed() < self.idle_timeout {
+            if matches!(reason, SharedSftpEviction::Idle60s)
+                && session.last_used.elapsed() < self.idle_timeout
+            {
                 return false;
             }
             cache.session.take()
@@ -363,16 +411,11 @@ impl SharedSftp {
         let Some(session) = session else {
             return false;
         };
-        let reason = if expired_only {
-            "idle timeout"
-        } else {
-            "idle channel released"
-        };
         self.evict(session, reason);
         true
     }
 
-    fn evict_instance(&self, instance_id: u64, reason: &'static str) {
+    fn evict_instance(&self, instance_id: u64, reason: SharedSftpEviction) {
         let session = self.cache.lock().unwrap().take_instance(instance_id);
         if let Some(session) = session {
             self.evict(session, reason);
@@ -384,7 +427,9 @@ impl SharedSftp {
         instance_id: u64,
         termination: &watch::Sender<Option<SshError>>,
         error: SshError,
+        local_eviction: Option<SharedSftpEviction>,
     ) {
+        let reason = local_eviction.unwrap_or_else(|| eviction_reason(&error));
         let session = {
             let mut cache = self.cache.lock().unwrap();
             // Cache admission and removal must observe termination together.
@@ -392,13 +437,17 @@ impl SharedSftp {
             cache.take_instance(instance_id)
         };
         if let Some(session) = session {
-            self.evict(session, "SFTP channel ended");
+            self.evict(session, reason);
         }
     }
 
-    fn evict(&self, session: CachedSftp, reason: &'static str) {
-        tracing::debug!(transport_id = ?self.transport_id, instance_id = session.instance_id, reason, "evicting shared SFTP channel");
-        session.fs.close.send_replace(true);
+    fn evict(&self, session: CachedSftp, reason: SharedSftpEviction) {
+        tracing::debug!(transport_id = ?self.transport_id, instance_id = session.instance_id, ?reason, "evicting shared SFTP channel");
+        self.timeline
+            .shared_sftp(session.instance_id, SharedSftpEvent::Evicted(reason));
+        if !session.fs.peer_closed.load(Ordering::Acquire) {
+            session.fs.close.send_replace(Some(reason));
+        }
     }
 
     async fn run<T>(
@@ -406,6 +455,7 @@ impl SharedSftp {
         transport: &SshTransport,
         action: impl AsyncFnOnce(&RemoteFs) -> Result<T, SshError>,
     ) -> Result<T, SshError> {
+        let _intent = transport.begin_shared_sftp_intent()?;
         let lock = tokio::select! {
             biased;
             reason = transport.wait_closed() => return Err(SshError::TransportClosed(reason)),
@@ -422,6 +472,14 @@ impl SharedSftp {
         }
         let (instance_id, cached) = {
             let mut cache = self.cache.lock().unwrap();
+            if cache
+                .session
+                .as_ref()
+                .is_some_and(|session| session.fs.peer_closed.load(Ordering::Acquire))
+                && let Some(session) = cache.session.take()
+            {
+                self.evict(session, SharedSftpEviction::ChannelClosed);
+            }
             if let Some(session) = &cache.session {
                 (session.instance_id, Some(Arc::clone(&session.fs)))
             } else {
@@ -431,6 +489,8 @@ impl SharedSftp {
         };
         let fs = if let Some(fs) = cached {
             tracing::debug!(transport_id = ?self.transport_id, instance_id, "reusing shared SFTP channel");
+            self.timeline
+                .shared_sftp(instance_id, SharedSftpEvent::Reused);
             fs
         } else {
             let fs = Arc::new(transport.open_shared_sftp(instance_id).await?);
@@ -438,11 +498,16 @@ impl SharedSftp {
             if let Some(error) = fs.ended.borrow().clone() {
                 return Err(error);
             }
+            if fs.peer_closed.load(Ordering::Acquire) {
+                return Err(channel_closed());
+            }
             cache.session = Some(CachedSftp {
                 instance_id,
                 fs: Arc::clone(&fs),
                 last_used: Instant::now(),
             });
+            self.timeline
+                .shared_sftp(instance_id, SharedSftpEvent::Created);
             fs
         };
 
@@ -453,12 +518,18 @@ impl SharedSftp {
             .client
             .try_lock()
             .is_ok_and(|client| !client.cleanup_failed);
-        if healthy_result && healthy_client {
+        if fs.peer_closed.load(Ordering::Acquire) {
+            self.evict_instance(instance_id, SharedSftpEviction::ChannelClosed);
+        } else if healthy_result && healthy_client {
             if let Some(session) = self.cache.lock().unwrap().session.as_mut() {
                 session.last_used = Instant::now();
             }
         } else {
-            self.evict_instance(instance_id, "SFTP operation failed");
+            let reason = result
+                .as_ref()
+                .err()
+                .map_or(SharedSftpEviction::IoError, eviction_reason);
+            self.evict_instance(instance_id, reason);
         }
         operation.instance_id = None;
         result
@@ -475,7 +546,7 @@ impl Drop for SharedSftpOperation<'_> {
     fn drop(&mut self) {
         if let Some(instance_id) = self.instance_id {
             self.shared
-                .evict_instance(instance_id, "SFTP operation canceled");
+                .evict_instance(instance_id, SharedSftpEviction::ChannelClosed);
         }
         self.shared.cache.lock().unwrap().busy = false;
         drop(self.lock.take());
@@ -483,14 +554,24 @@ impl Drop for SharedSftpOperation<'_> {
     }
 }
 
-struct CancelOnDrop<'a>(Option<&'a watch::Sender<bool>>);
+fn eviction_reason(error: &SshError) -> SharedSftpEviction {
+    match error {
+        SshError::ChannelClosed { .. } | SshError::TransportClosed(_) => {
+            SharedSftpEviction::ChannelClosed
+        }
+        SshError::Timeout { .. } => SharedSftpEviction::Timeout,
+        _ => SharedSftpEviction::IoError,
+    }
+}
+
+struct CancelOnDrop<'a>(Option<&'a watch::Sender<Option<SharedSftpEviction>>>);
 
 impl Drop for CancelOnDrop<'_> {
     fn drop(&mut self) {
         if let Some(close) = self.0 {
             // A canceled OPEN or OPENDIR may already have allocated a remote
             // handle. Closing the channel also releases handles we never saw.
-            close.send_replace(true);
+            close.send_replace(Some(SharedSftpEviction::ChannelClosed));
         }
     }
 }
@@ -501,9 +582,13 @@ async fn wait_for_end(ended: &mut watch::Receiver<Option<SshError>>) -> SshError
         .await
         .ok()
         .and_then(|error| error.clone())
-        .unwrap_or(SshError::ChannelClosed {
-            operation: CHANNEL_OPERATION,
-        })
+        .unwrap_or_else(channel_closed)
+}
+
+fn channel_closed() -> SshError {
+    SshError::ChannelClosed {
+        operation: CHANNEL_OPERATION,
+    }
 }
 
 struct SftpClient {
@@ -797,14 +882,20 @@ pub(super) async fn serve_sftp(
     deadline: Instant,
     disconnected: watch::Receiver<Option<String>>,
     shared: Option<(Arc<SharedSftp>, u64)>,
+    timeline: Arc<TransportTimeline>,
 ) {
+    let kind = if shared.is_some() {
+        ChannelKind::SharedSftp
+    } else {
+        ChannelKind::Sftp
+    };
     let operation_timeout = shared
         .as_ref()
         .map_or(OPERATION_TIMEOUT, |(shared, _)| shared.operation_timeout);
     let shared = shared.map(|(shared, instance_id)| (Arc::downgrade(&shared), instance_id));
-    let (mut reader, writer) = channel.split();
+    let (reader, writer) = channel.split();
     run_sftp(
-        &mut reader,
+        reader,
         &writer,
         reply,
         deadline,
@@ -813,18 +904,11 @@ pub(super) async fn serve_sftp(
         shared,
     )
     .await;
-    // Release russh's inbox before sending shutdown packets. The shared
-    // connection may be waiting to deliver another message to this inbox.
-    drop(reader);
-    let _ = timeout(SHUTDOWN_TIMEOUT, async {
-        let _ = writer.eof().await;
-        let _ = writer.close().await;
-    })
-    .await;
+    close_channel(&writer, true, &timeline, kind).await;
 }
 
 async fn run_sftp(
-    reader: &mut ChannelReadHalf,
+    mut reader: ChannelReadHalf,
     writer: &ChannelWriteHalf<client::Msg>,
     mut reply: oneshot::Sender<Result<RemoteFs, SshError>>,
     deadline: Instant,
@@ -836,7 +920,7 @@ async fn run_sftp(
         biased;
         reason = wait_for_disconnect(&mut disconnected) => Err(SshError::TransportClosed(reason)),
         () = reply.closed() => return,
-        result = timeout_at(deadline, request_subsystem(reader, writer)) => {
+        result = timeout_at(deadline, request_subsystem(&mut reader, writer)) => {
             result.unwrap_or(Err(SshError::Timeout { operation: OPEN_OPERATION }))
         }
     };
@@ -846,61 +930,85 @@ async fn run_sftp(
     }
 
     let (packets, incoming) = mpsc::channel(INBOUND_PACKETS);
+    let mut packets = Some(packets);
+    let (drained, reader_drained) = oneshot::channel();
     let (_write_lifetime, writer_stopped) = oneshot::channel();
     let transport_lost = Arc::new(Notify::new());
+    let peer_closed = Arc::new(AtomicBool::new(false));
     let stream = SftpStream {
         incoming,
         pending: Bytes::new(),
+        drained: Some(drained),
         writer: writer.make_writer(),
         writer_stopped,
         transport_lost: Arc::clone(&transport_lost),
     };
-    let pump = pump_packets(reader, &packets);
+    let pump = pump_packets(reader, &mut packets, &peer_closed, reader_drained);
     tokio::pin!(pump);
     let initialized = tokio::select! {
         biased;
         reason = wait_for_disconnect(&mut disconnected) => Err(SshError::TransportClosed(reason)),
         () = reply.closed() => return,
-        error = &mut pump => Err(error),
-        () = transport_lost.notified() => Err(SshError::TransportClosed(TRANSPORT_CLOSED.into())),
         result = timeout_at(deadline, SftpClient::new(stream)) => {
             result.unwrap_or(Err(SshError::Timeout { operation: OPEN_OPERATION }))
+        }
+        error = &mut pump => Err(error),
+        () = while_peer_open(transport_lost.notified(), &peer_closed) => {
+            Err(SshError::TransportClosed(TRANSPORT_CLOSED.into()))
         }
     };
     let client = match initialized {
         Ok(client) => client,
         Err(error) => {
+            let error = if peer_closed.load(Ordering::Acquire)
+                && !matches!(error, SshError::TransportClosed(_))
+            {
+                channel_closed()
+            } else {
+                error
+            };
             let _ = reply.send(Err(resolve_transport_error(error, &mut disconnected).await));
             return;
         }
     };
 
-    let (close, mut closing) = watch::channel(false);
+    let (close, mut closing) = watch::channel(None);
     let (termination, ended) = watch::channel(None);
     if reply
         .send(Ok(RemoteFs {
             client: Mutex::new(client),
             close,
             ended,
+            peer_closed: Arc::clone(&peer_closed),
             operation_timeout,
         }))
         .is_err()
     {
         return;
     }
-    let error = tokio::select! {
+    let local_close = async {
+        closing
+            .wait_for(Option::is_some)
+            .await
+            .ok()
+            .and_then(|reason| *reason)
+    };
+    let (error, local_eviction) = tokio::select! {
         biased;
-        reason = wait_for_disconnect(&mut disconnected) => SshError::TransportClosed(reason),
-        _ = closing.wait_for(|close| *close) => SshError::ChannelClosed { operation: CHANNEL_OPERATION },
-        error = &mut pump => error,
-        () = transport_lost.notified() => SshError::TransportClosed(TRANSPORT_CLOSED.into()),
-        () = packets.closed() => SshError::ChannelClosed { operation: CHANNEL_OPERATION },
+        reason = wait_for_disconnect(&mut disconnected) => (SshError::TransportClosed(reason), None),
+        error = &mut pump => (error, None),
+        reason = while_peer_open(local_close, &peer_closed) => {
+            (channel_closed(), reason)
+        }
+        () = while_peer_open(transport_lost.notified(), &peer_closed) => {
+            (SshError::TransportClosed(TRANSPORT_CLOSED.into()), None)
+        }
     };
     let error = resolve_transport_error(error, &mut disconnected).await;
     if let Some((shared, instance_id)) = shared
         && let Some(shared) = shared.upgrade()
     {
-        shared.channel_ended(instance_id, &termination, error);
+        shared.channel_ended(instance_id, &termination, error, local_eviction);
     } else {
         termination.send_replace(Some(error));
     }
@@ -938,27 +1046,53 @@ async fn request_subsystem(
     Ok(())
 }
 
-async fn pump_packets(reader: &mut ChannelReadHalf, packets: &mpsc::Sender<Bytes>) -> SshError {
+async fn while_peer_open<T>(event: impl Future<Output = T>, peer_closed: &AtomicBool) -> T {
+    let result = event.await;
+    if peer_closed.load(Ordering::Acquire) {
+        // The inbound decoder owns completion while it drains the final data.
+        pending().await
+    } else {
+        result
+    }
+}
+
+async fn pump_packets(
+    mut reader: ChannelReadHalf,
+    packets: &mut Option<mpsc::Sender<Bytes>>,
+    peer_closed: &AtomicBool,
+    reader_drained: oneshot::Receiver<()>,
+) -> SshError {
+    let sender = packets.as_ref().expect("SFTP packet pump starts once");
     loop {
-        match reader.wait().await {
-            Some(ChannelMsg::Data { data }) if !data.is_empty() => match packets.try_send(data) {
+        let message = tokio::select! {
+            biased;
+            () = sender.closed() => return channel_closed(),
+            message = reader.wait() => message,
+        };
+        match message {
+            Some(ChannelMsg::Data { data }) if !data.is_empty() => match sender.try_send(data) {
                 Ok(()) => {}
                 Err(mpsc::error::TrySendError::Full(_)) => return SshError::SftpBacklog,
-                Err(mpsc::error::TrySendError::Closed(_)) => break,
+                Err(mpsc::error::TrySendError::Closed(_)) => return channel_closed(),
             },
             Some(ChannelMsg::Eof | ChannelMsg::Close) => break,
             Some(_) => {}
             None => return SshError::TransportClosed(TRANSPORT_CLOSED.into()),
         }
     }
-    SshError::ChannelClosed {
-        operation: CHANNEL_OPERATION,
-    }
+    // Stop delivering inbound data and release the SSH inbox. The SFTP
+    // decoder sees EOF only after consuming the last queued byte.
+    peer_closed.store(true, Ordering::Release);
+    drop(reader);
+    drop(packets.take());
+    let _ = timeout(INBOUND_DRAIN_TIMEOUT, reader_drained).await;
+    channel_closed()
 }
 
 struct SftpStream<W> {
     incoming: mpsc::Receiver<Bytes>,
     pending: Bytes,
+    drained: Option<oneshot::Sender<()>>,
     writer: W,
     writer_stopped: oneshot::Receiver<()>,
     transport_lost: Arc<Notify>,
@@ -976,7 +1110,12 @@ impl<W: Unpin> AsyncRead for SftpStream<W> {
         if self.pending.is_empty() {
             match ready!(self.incoming.poll_recv(cx)) {
                 Some(data) => self.pending = data,
-                None => return Poll::Ready(Ok(())),
+                None => {
+                    if let Some(drained) = self.drained.take() {
+                        let _ = drained.send(());
+                    }
+                    return Poll::Ready(Ok(()));
+                }
             }
         }
         let len = self.pending.len().min(buf.remaining());
@@ -1016,5 +1155,94 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for SftpStream<W> {
     fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         // serve_sftp owns EOF and Close on the SSH channel.
         Poll::Ready(Ok(()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::poll_fn;
+
+    use tokio::io::AsyncReadExt as _;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn operation_repolls_final_reply_delivered_between_select_branches() {
+        let (stream, _peer) = tokio::io::duplex(64);
+        let (termination, ended) = watch::channel(None);
+        let (close, _closing) = watch::channel(None);
+        let fs = RemoteFs {
+            client: Mutex::new(SftpClient {
+                raw: RawSftpSession::new(stream),
+                limits: Limits::default(),
+                cleanup_failed: false,
+            }),
+            close,
+            ended,
+            peer_closed: Arc::new(AtomicBool::new(false)),
+            operation_timeout: OPERATION_TIMEOUT,
+        };
+
+        for complete_reply in [true, false] {
+            termination.send_replace(None);
+            let (reply, mut response) = oneshot::channel();
+            let mut reply = Some(reply);
+            let mut first_poll = true;
+            let result = fs
+                .run(CHANNEL_OPERATION, async |_| {
+                    poll_fn(|cx| {
+                        let result = Pin::new(&mut response).poll(cx);
+                        if std::mem::take(&mut first_poll) {
+                            assert!(result.is_pending());
+                            if complete_reply {
+                                reply.take().unwrap().send(42).unwrap();
+                            }
+                            termination.send_replace(Some(channel_closed()));
+                        }
+                        result.map(|result| result.map_err(|_| channel_closed()))
+                    })
+                    .await
+                })
+                .await;
+            if complete_reply {
+                assert_eq!(result.unwrap(), 42);
+            } else {
+                assert!(matches!(result, Err(SshError::ChannelClosed { .. })));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn inbound_drain_signals_only_after_pending_and_queued_bytes_are_read() {
+        let (packets, incoming) = mpsc::channel(2);
+        let (drained, mut reader_drained) = oneshot::channel();
+        let (_writer_lifetime, writer_stopped) = oneshot::channel();
+        let mut stream = SftpStream {
+            incoming,
+            pending: Bytes::new(),
+            drained: Some(drained),
+            writer: tokio::io::sink(),
+            writer_stopped,
+            transport_lost: Arc::new(Notify::new()),
+        };
+        packets.try_send(Bytes::from_static(b"abc")).unwrap();
+        packets.try_send(Bytes::from_static(b"de")).unwrap();
+        drop(packets);
+
+        let mut bytes = [0; 5];
+        stream.read_exact(&mut bytes[..2]).await.unwrap();
+        assert!(stream.read(&mut []).await.unwrap() == 0);
+        assert!(matches!(
+            reader_drained.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        stream.read_exact(&mut bytes[2..]).await.unwrap();
+        assert_eq!(&bytes, b"abcde");
+        assert!(matches!(
+            reader_drained.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert_eq!(stream.read(&mut bytes).await.unwrap(), 0);
+        assert_eq!(reader_drained.try_recv(), Ok(()));
     }
 }

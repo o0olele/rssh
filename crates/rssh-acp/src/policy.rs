@@ -74,10 +74,15 @@ struct State {
     models: Option<SessionModelCatalog>,
     model_change_pending: bool,
     turn: Option<Turn>,
+    transport_closed: Option<TransportClosed>,
     next_turn: u64,
     grants: HashSet<Operation>,
     pending: HashMap<u64, PendingApproval>,
     tool_calls: HashMap<ToolCallId, ToolDetails>,
+}
+
+struct TransportClosed {
+    turn_id: Option<u64>,
 }
 
 pub(crate) struct Policy {
@@ -400,8 +405,30 @@ impl Policy {
         self.emit(AcpUiEvent::StateChanged(AcpSessionState::Ready));
     }
 
-    pub(crate) fn invalidate(&self) {
+    pub(crate) fn transport_closed(&self) -> bool {
+        self.state.lock().transport_closed.is_some()
+    }
+
+    pub(crate) fn closed_transport_for(&self, turn: &Turn) -> bool {
+        self.state
+            .lock()
+            .transport_closed
+            .as_ref()
+            .and_then(|close| close.turn_id)
+            == Some(turn.id)
+    }
+
+    pub(crate) fn invalidate(&self, transport_closed: bool, record_transport_close: impl FnOnce()) {
         let mut state = self.state.lock();
+        if transport_closed && state.transport_closed.is_none() {
+            record_transport_close();
+            let turn_id = state
+                .turn
+                .as_ref()
+                .filter(|turn| self.check(&state, turn).is_ok())
+                .map(|turn| turn.id);
+            state.transport_closed = Some(TransportClosed { turn_id });
+        }
         self.shutdown.cancel();
         state.binding = None;
         state.ready = false;
@@ -529,5 +556,42 @@ impl Drop for PendingGuard<'_> {
                 decision: ApprovalDecision::Deny,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transport_close_reply_applies_only_to_the_turn_active_at_disconnect() {
+        let (events, _receive) = async_channel::bounded(32);
+        let policy = Policy::new(
+            TargetBinding {
+                pane_id: 1,
+                generation: 2,
+                ssh_session_id: "ssh-fixture".into(),
+                host_label: "fixture".into(),
+                host: "localhost".into(),
+                port: 22,
+                username: "tester".into(),
+            },
+            AgentIsolationMode::StrictRemote,
+            false,
+            events,
+        );
+        policy.bind("agent-fixture".into()).unwrap();
+        policy.mark_ready().unwrap();
+        let previous = policy.start_turn().unwrap();
+        policy.finish_turn(&previous, crate::StopReason::EndTurn);
+        let current = policy.start_turn().unwrap();
+
+        policy.invalidate(true, || assert!(!current.cancellation.is_cancelled()));
+        policy.invalidate(true, || panic!("recorded transport closure twice"));
+
+        assert!(current.cancellation.is_cancelled());
+        assert!(policy.closed_transport_for(&current));
+        assert!(!policy.closed_transport_for(&previous));
+        assert!(matches!(policy.turn(None), Err(AcpError::Inactive)));
     }
 }

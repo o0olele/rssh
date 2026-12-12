@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_channel::Receiver;
 use rssh_acp::{
@@ -15,7 +16,7 @@ use rssh_acp::{
 use rssh_config::{AgentAdapterKind, AgentIsolationMode, AgentProfile};
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 
 use loopback::{Loopback, NOTES, WAIT};
 
@@ -475,6 +476,57 @@ async fn failed_and_timed_out_handshakes_reap_the_child() {
             assert_eq!(wait, WAIT_OBJECT_0, "probe left {mode} agent running");
         }
     }
+}
+
+#[tokio::test]
+async fn mcp_exec_preserves_output_and_only_hints_on_gateway_login_failures() {
+    let ssh = Loopback::start().await;
+    let session = Session::start(
+        &ssh,
+        profile("http", AgentAdapterKind::Custom),
+        None,
+        true,
+        1,
+    )
+    .await;
+    let cases = [
+        ("echo hello", 105, loopback::GATEWAY_ERROR, "", true),
+        ("other_error", 105, "some other error", "", false),
+        ("gateway_stderr", 1, "", loopback::GATEWAY_STDERR, true),
+        ("print_message", 0, loopback::GATEWAY_ERROR, "", false),
+    ];
+    session.send(&cases.map(|(command, ..)| mcp("rssh_exec", json!({"command": command}))));
+    session
+        .remote_approval(ApprovalDecision::AllowForSession)
+        .await;
+    let responses = session.finish().await.values();
+    assert_eq!(responses.len(), cases.len());
+    for (response, (_, code, stdout, stderr, expected_hint)) in responses.iter().zip(cases) {
+        let mut result = data(response);
+        assert_eq!(response["body"]["result"]["structuredContent"], result);
+        let text = response["body"]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert_eq!(serde_json::from_str::<Value>(text).unwrap(), result);
+        let hint = result.as_object_mut().unwrap().remove("hint");
+        assert_eq!(hint.is_some(), expected_hint);
+        if let Some(hint) = hint {
+            let hint = hint.as_str().unwrap();
+            assert!(hint.contains("username/server/account"));
+            assert!(hint.contains("rssh_terminal_stage"));
+            assert!(hint.contains("rssh_terminal_snapshot"));
+        }
+        assert_eq!(
+            result,
+            json!({
+                "stdout": stdout, "stderr": stderr, "exit_code": code,
+                "stdout_truncated": false, "stderr_truncated": false,
+                "termination": "exited", "exit_signal": null
+            })
+        );
+    }
+    assert!(session.terminal.staged.lock().unwrap().is_empty());
+    session.close().await;
 }
 
 #[tokio::test]
@@ -944,6 +996,106 @@ async fn cancelling_a_turn_terminates_its_remote_operation_and_drops_late_stream
         .values();
     assert_eq!(response[0]["result"]["content"], NOTES);
     session.close().await;
+}
+
+#[tokio::test]
+async fn only_authenticated_current_mcp_calls_receive_the_transport_closed_error() {
+    let ssh = Loopback::start().await;
+    let session = Session::start(
+        &ssh,
+        profile("http", AgentAdapterKind::Custom),
+        None,
+        true,
+        1,
+    )
+    .await;
+    let mut unauthorized = mcp("rssh_exec", json!({"command": "unauthenticated"}));
+    unauthorized["auth"] = json!("wrong");
+    assert_eq!(
+        session.run(&[unauthorized]).await.values()[0]["status"],
+        401
+    );
+
+    let directory = tempfile::tempdir().unwrap();
+    let cancelled_reply = directory.path().join("cancelled.json");
+    let mut cancelled = mcp("rssh_exec", json!({"command": "hold_cancelled_mcp"}));
+    cancelled["result_path"] = json!(cancelled_reply);
+    session.send(&[cancelled]);
+    session.remote_approval(ApprovalDecision::AllowOnce).await;
+    let cancelled_channel = ssh.probe.wait_for_exec("hold_cancelled_mcp").await;
+    session.handle.cancel_turn().unwrap();
+    assert_eq!(recorded_reply(&cancelled_reply).await["status"], 409);
+    assert!(session.finish().await.text.is_empty());
+    ssh.probe.wait_for_close(cancelled_channel).await;
+
+    let disconnected_reply = directory.path().join("disconnected.json");
+    let mut disconnected = mcp("rssh_exec", json!({"command": "hold_disconnected_mcp"}));
+    disconnected["result_path"] = json!(disconnected_reply);
+    session.send(&[disconnected]);
+    session.remote_approval(ApprovalDecision::AllowOnce).await;
+    ssh.probe.wait_for_exec("hold_disconnected_mcp").await;
+    ssh.disconnect();
+    ssh.wait_for_disconnect().await;
+    // The app can observe pane disconnect and revoke the binding before the
+    // MCP handler wakes up.
+    session.handle.invalidate_and_close();
+    assert_eq!(
+        recorded_reply(&disconnected_reply).await,
+        json!({
+            "status": 200,
+            "body": {
+                "jsonrpc": "2.0", "id": 1,
+                "result": {
+                    "content": [{"type": "text", "text": "SSH transport closed"}],
+                    "isError": true
+                }
+            }
+        })
+    );
+    session.close().await;
+}
+
+#[tokio::test]
+async fn native_acp_attempts_the_transport_closed_reply_before_shutdown() {
+    let ssh = Loopback::start().await;
+    let session = Session::start(
+        &ssh,
+        profile("native", AgentAdapterKind::Custom),
+        None,
+        true,
+        1,
+    )
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let reply = directory.path().join("native.json");
+    let mut call = native("terminal/create", json!({"command": "hold_exec_reply"}));
+    call["result_path"] = json!(reply);
+    session.send(&[call]);
+    session.remote_approval(ApprovalDecision::AllowOnce).await;
+    ssh.probe.wait_for_exec("hold_exec_reply").await;
+    ssh.disconnect();
+    ssh.wait_for_disconnect().await;
+    session.handle.invalidate_and_close();
+    let reply = recorded_reply(&reply).await;
+    assert_eq!(reply["error"]["code"], -32000);
+    assert_eq!(reply["error"]["message"], "SSH transport closed");
+    assert!(reply["error"]["data"].is_null());
+    session.close().await;
+}
+
+async fn recorded_reply(path: &Path) -> Value {
+    timeout(WAIT, async {
+        loop {
+            if let Ok(bytes) = tokio::fs::read(path).await
+                && let Ok(reply) = serde_json::from_slice(&bytes)
+            {
+                return reply;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("mock agent did not receive a reply before shutdown")
 }
 
 #[tokio::test]

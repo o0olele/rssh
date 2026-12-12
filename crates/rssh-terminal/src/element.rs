@@ -81,6 +81,19 @@ pub struct TerminalElement {
 }
 
 impl TerminalElement {
+    /// Width required by the renderer, including both horizontal insets.
+    pub fn width_for_columns(
+        columns: usize,
+        family: &str,
+        font_size: Pixels,
+        ligatures: bool,
+        window: &Window,
+        cx: &mut App,
+    ) -> Pixels {
+        let (_, cell, _) = TerminalFonts::measure(Some(family), font_size, ligatures, window, cx);
+        PADDING_X * 2. + cell * columns
+    }
+
     #[track_caller]
     pub fn new(engine: TerminalEngine) -> Self {
         Self {
@@ -153,6 +166,47 @@ struct TerminalFonts {
 impl Global for TerminalFonts {}
 
 impl TerminalFonts {
+    fn measure(
+        family: Option<&str>,
+        size: Pixels,
+        ligatures: bool,
+        window: &Window,
+        cx: &mut App,
+    ) -> (Font, Pixels, Pixels) {
+        if !cx.has_global::<Self>() {
+            cx.set_global(Self::load(window));
+        }
+        let defaults = cx.global::<Self>();
+        let mut regular = defaults.regular.clone();
+        if let Some(family) = family
+            && regular.family.as_ref() != family
+            && defaults
+                .names
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(family))
+        {
+            regular.family = family.to_owned().into();
+        }
+        if !ligatures {
+            regular.features = defaults.no_ligatures.clone();
+        }
+        let sample = window.text_system().layout_line(
+            "0",
+            size,
+            &[TextRun {
+                len: 1,
+                font: regular.clone(),
+                ..TextRun::default()
+            }],
+            None,
+        );
+        (
+            regular,
+            sample.width.max(px(1.)),
+            sample.ascent - sample.descent,
+        )
+    }
+
     fn load(window: &Window) -> Self {
         let names = window.text_system().all_font_names();
         let family = ["JetBrains Mono", "Cascadia Mono", "Consolas"]
@@ -199,36 +253,15 @@ impl Element for TerminalElement {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        if !cx.has_global::<TerminalFonts>() {
-            cx.set_global(TerminalFonts::load(window));
-        }
-        let defaults = cx.global::<TerminalFonts>();
-        let mut regular = defaults.regular.clone();
-        if let Some(family) = &self.font_family
-            && defaults
-                .names
-                .iter()
-                .any(|name| name.eq_ignore_ascii_case(family.as_ref()))
-        {
-            regular.family = family.clone();
-        }
-        if !self.ligatures {
-            regular.features = defaults.no_ligatures.clone();
-        }
-
-        let sample = window.text_system().layout_line(
-            "0",
+        let (regular, cell_width, baseline_offset) = TerminalFonts::measure(
+            self.font_family.as_deref(),
             self.font_size,
-            &[TextRun {
-                len: 1,
-                font: regular.clone(),
-                ..TextRun::default()
-            }],
-            None,
+            self.ligatures,
+            window,
+            cx,
         );
-        let cell_width = sample.width.max(px(1.));
         let line_height = self.font_size * self.line_height_factor;
-        let baseline = (line_height + sample.ascent - sample.descent) * 0.5;
+        let baseline = (line_height + baseline_offset) * 0.5;
 
         let style = Style {
             size: size(relative(1.).into(), relative(1.).into()),

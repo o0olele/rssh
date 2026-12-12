@@ -6867,9 +6867,11 @@ dependencies = [
  "dirs 6.0.0",
  "keyring",
  "serde",
+ "serde_json",
  "ssh2-config",
  "thiserror 2.0.21",
  "toml 0.8.23",
+ "tracing",
  "uuid",
 ]
 
@@ -6883,8 +6885,10 @@ dependencies = [
  "bytes",
  "futures-util",
  "hmac 0.13.0",
+ "rssh-config",
  "russh",
  "russh-sftp",
+ "serde_json",
  "sha1",
  "sha2 0.10.9",
  "socket2",

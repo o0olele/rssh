@@ -2,12 +2,18 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use rssh_config::diagnostics::{
+    ChannelEvent, ChannelKind, ExecOutcome, ExecSignalName, ExecSummary,
+};
 use russh::{Channel, ChannelMsg, ChannelReadHalf, ChannelWriteHalf, Sig, client};
 use tokio::sync::{oneshot, watch};
 use tokio::time::{Instant, sleep_until, timeout};
 
-use super::transport::{TRANSPORT_CLOSED, resolve_transport_error, wait_for_disconnect};
-use super::{SHUTDOWN_TIMEOUT, SshError};
+use super::SshError;
+use super::diagnostics::TransportTimeline;
+use super::transport::{
+    TRANSPORT_CLOSED, close_channel, resolve_transport_error, send_channel_eof, wait_for_disconnect,
+};
 
 const DEFAULT_OUTPUT_LIMIT: usize = 256 * 1024;
 const CANCEL_GRACE: Duration = Duration::from_millis(250);
@@ -199,6 +205,21 @@ impl ExecCapture {
             stderr_truncated: self.stderr.truncated(),
         }
     }
+
+    fn summary(&self, peer: &PeerExit, termination: ExecOutcome) -> ExecSummary {
+        ExecSummary {
+            exit_status: peer.exit_status,
+            exit_signal: peer
+                .exit_signal
+                .as_ref()
+                .map(|signal| ExecSignalName::from_ssh_name(&signal.signal_name)),
+            termination,
+            stdout_bytes: self.stdout.total,
+            stderr_bytes: self.stderr.total,
+            stdout_truncated: self.stdout.truncated(),
+            stderr_truncated: self.stderr.truncated(),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -323,6 +344,7 @@ pub(super) async fn serve_exec(
     deadline: Instant,
     mut ready: oneshot::Sender<Result<ExecChannel, SshError>>,
     mut disconnected: watch::Receiver<Option<String>>,
+    timeline: Arc<TransportTimeline>,
 ) {
     let (mut reader, writer) = channel.split();
     let capture = Arc::new(Mutex::new(ExecCapture::new(options)));
@@ -338,21 +360,44 @@ pub(super) async fn serve_exec(
     if !matches!(start, Some(Ok(()))) {
         let cancel_pending_exec =
             request_sent && matches!(start, None | Some(Err(SshError::Timeout { .. })));
-        if let Some(Err(error)) = start {
-            let error = resolve_transport_error(error, &mut disconnected).await;
+        let error = if let Some(Err(error)) = start {
+            Some(resolve_transport_error(error, &mut disconnected).await)
+        } else {
+            None
+        };
+        let outcome = match &error {
+            Some(SshError::ExecRejected) => {
+                timeline.channel(
+                    Some(ChannelKind::Exec),
+                    Some(writer.id()),
+                    ChannelEvent::ExecRequestRejected,
+                );
+                ExecOutcome::RequestRejected
+            }
+            Some(SshError::Timeout { .. }) => ExecOutcome::RequestTimedOut,
+            Some(SshError::ChannelClosed { .. }) => ExecOutcome::RequestClosed,
+            Some(SshError::TransportClosed(_)) => ExecOutcome::TransportClosed,
+            Some(_) => ExecOutcome::RequestFailed,
+            None => ExecOutcome::RequestCanceled,
+        };
+        let summary = capture.lock().unwrap().summary(&peer, outcome);
+        timeline.exec_finished(writer.id(), summary);
+        if let Some(error) = error {
             let _ = ready.send(Err(error));
         }
         drop(reader);
-        let shutdown = async {
-            if cancel_pending_exec {
-                request_kill(&writer, false).await;
-            }
-            let _ = writer.close().await;
-        };
-        let _ = timeout(SHUTDOWN_TIMEOUT, shutdown).await;
+        if cancel_pending_exec {
+            let _ = timeout(CANCEL_GRACE, writer.signal(Sig::KILL)).await;
+        }
+        close_channel(&writer, cancel_pending_exec, &timeline, ChannelKind::Exec).await;
         return;
     }
 
+    timeline.channel(
+        Some(ChannelKind::Exec),
+        Some(writer.id()),
+        ChannelEvent::ExecRequestAccepted,
+    );
     let (cancel, mut canceled) = watch::channel(false);
     let (completed, completion) = watch::channel(None);
     let _ = ready.send(Ok(ExecChannel {
@@ -367,7 +412,12 @@ pub(super) async fn serve_exec(
         reason = wait_for_disconnect(&mut disconnected) => Err(SshError::TransportClosed(reason)),
         _ = canceled.wait_for(|canceled| *canceled) => Ok(ExecTermination::Killed),
         () = sleep_until(deadline) => Ok(ExecTermination::TimedOut),
-        result = run_exec(&mut reader, &writer, &capture, &mut peer, &mut eof_sent) => {
+        result = run_exec(
+            receive_output(&mut reader, &capture, &mut peer),
+            writer.eof(),
+            &mut eof_sent,
+            |event| timeline.channel(Some(ChannelKind::Exec), Some(writer.id()), event),
+        ) => {
             result.map(|()| ExecTermination::Exited)
         }
     };
@@ -379,7 +429,7 @@ pub(super) async fn serve_exec(
         let canceled = tokio::select! {
             biased;
             reason = wait_for_disconnect(&mut disconnected) => Err(SshError::TransportClosed(reason)),
-            result = cancel_exec(&mut reader, &writer, &capture, &mut peer, eof_sent) => result,
+            result = cancel_exec(&mut reader, &writer, &capture, &mut peer, &mut eof_sent, &timeline) => result,
         };
         if let Err(error) = canceled {
             termination = Err(error);
@@ -393,8 +443,19 @@ pub(super) async fn serve_exec(
     // Dropping the inbox before sending close unblocks russh even if the remote
     // keeps producing data after the cancellation grace period.
     drop(reader);
-    close_channel(&writer).await;
-    capture.lock().unwrap().finished = true;
+    close_channel(&writer, !eof_sent, &timeline, ChannelKind::Exec).await;
+    let outcome = match &termination {
+        Ok(ExecTermination::Exited) => ExecOutcome::Exited,
+        Ok(ExecTermination::Killed) => ExecOutcome::Killed,
+        Ok(ExecTermination::TimedOut) => ExecOutcome::TimedOut,
+        Err(_) => ExecOutcome::TransportClosed,
+    };
+    let summary = {
+        let mut capture = capture.lock().unwrap();
+        capture.finished = true;
+        capture.summary(&peer, outcome)
+    };
+    timeline.exec_finished(writer.id(), summary);
     completed.send_replace(Some(termination.map(|termination| ExecCompletion {
         exit_status: peer.exit_status,
         exit_signal: peer.exit_signal,
@@ -434,19 +495,23 @@ async fn start_exec(
     }
 }
 
-async fn run_exec(
-    reader: &mut ChannelReadHalf,
-    writer: &ChannelWriteHalf<client::Msg>,
-    capture: &Mutex<ExecCapture>,
-    peer: &mut PeerExit,
+async fn run_exec<E>(
+    receive: impl Future<Output = Result<(), SshError>>,
+    eof: impl Future<Output = Result<(), E>>,
     eof_sent: &mut bool,
+    record: impl FnOnce(ChannelEvent),
 ) -> Result<(), SshError> {
-    let receive = receive_output(reader, capture, peer);
     tokio::pin!(receive);
+    // Keep the queue reservation alive while reading output. The caller
+    // bounds both futures with the command's deadline.
     tokio::select! {
-        result = writer.eof() => {
-            result.map_err(|_| SshError::TransportClosed(TRANSPORT_CLOSED.into()))?;
+        result = eof => {
+            if result.is_err() {
+                record(ChannelEvent::LocalEofFailed);
+                return Err(SshError::TransportClosed(TRANSPORT_CLOSED.into()));
+            }
             *eof_sent = true;
+            record(ChannelEvent::LocalEofQueued);
             receive.await
         }
         result = &mut receive => result,
@@ -473,33 +538,83 @@ async fn cancel_exec(
     writer: &ChannelWriteHalf<client::Msg>,
     capture: &Mutex<ExecCapture>,
     peer: &mut PeerExit,
-    eof_sent: bool,
+    eof_sent: &mut bool,
+    timeline: &TransportTimeline,
 ) -> Result<(), SshError> {
     let graceful = async {
         let receive = receive_output(reader, capture, peer);
         tokio::pin!(receive);
         tokio::select! {
-            () = request_kill(writer, eof_sent) => receive.await,
+            () = async {
+                let _ = writer.signal(Sig::KILL).await;
+                if !*eof_sent {
+                    *eof_sent = matches!(send_channel_eof(writer, timeline, ChannelKind::Exec).await, ChannelEvent::LocalEofQueued);
+                }
+            } => receive.await,
             result = &mut receive => result,
         }
     };
     timeout(CANCEL_GRACE, graceful).await.unwrap_or(Ok(()))
 }
 
-async fn request_kill(writer: &ChannelWriteHalf<client::Msg>, eof_sent: bool) {
-    let _ = writer.signal(Sig::KILL).await;
-    if !eof_sent {
-        let _ = writer.eof().await;
-    }
-}
-
-async fn close_channel(writer: &ChannelWriteHalf<client::Msg>) {
-    let _ = timeout(SHUTDOWN_TIMEOUT, writer.close()).await;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exec_diagnostics_count_the_full_streams_before_truncation() {
+        let mut capture = ExecCapture::new(ExecOptions {
+            stdout_max_bytes: 3,
+            stderr_max_bytes: 0,
+            ..ExecOptions::default()
+        });
+        capture.stdout.push(b"abc");
+        capture.stdout.push(b"def");
+        capture.stderr.push(b"private error");
+        let summary = capture.summary(&PeerExit::default(), ExecOutcome::TimedOut);
+        assert_eq!(summary.stdout_bytes, 6);
+        assert_eq!(summary.stderr_bytes, 13);
+        assert!(summary.stdout_truncated && summary.stderr_truncated);
+    }
+
+    #[tokio::test]
+    async fn initial_stdin_eof_survives_send_queue_backpressure_while_reading_output() {
+        let (send, mut queue) = tokio::sync::mpsc::channel(1);
+        send.try_send("pending SSH message").unwrap();
+        let (output, stdout) = oneshot::channel();
+        let (output_read, read) = oneshot::channel();
+        let (exit, exited) = oneshot::channel();
+        let mut eof_sent = false;
+        let mut events = Vec::new();
+        let receive = async {
+            assert_eq!(stdout.await.unwrap(), b"stdout");
+            output_read.send(()).unwrap();
+            exited.await.unwrap();
+            Ok(())
+        };
+        let peer = async {
+            output.send(b"stdout").unwrap();
+            read.await.unwrap();
+            // Hold the queue full beyond the 500 ms shutdown EOF budget.
+            tokio::time::sleep(Duration::from_millis(650)).await;
+            assert_eq!(queue.recv().await, Some("pending SSH message"));
+            assert_eq!(queue.recv().await, Some("stdin EOF"));
+            exit.send(()).unwrap();
+        };
+        let (result, ()) = timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                run_exec(receive, send.send("stdin EOF"), &mut eof_sent, |event| {
+                    events.push(event)
+                }),
+                peer,
+            )
+        })
+        .await
+        .expect("exec should send stdin EOF before its deadline");
+        result.unwrap();
+        assert!(eof_sent);
+        assert_eq!(events, [ChannelEvent::LocalEofQueued]);
+    }
 
     fn terminal_with_limit(terminal_max_bytes: usize) -> ExecChannel {
         ExecChannel {

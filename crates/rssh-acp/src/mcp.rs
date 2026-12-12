@@ -6,14 +6,17 @@ use std::time::Duration;
 
 use agent_client_protocol::v1::schema as acp;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use rssh_config::diagnostics::AgentDiagnosticSource;
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
 
-use crate::bridge::Bridge;
+use crate::AcpError;
+use crate::bridge::{Bridge, TRANSPORT_REPLY_GRACE};
 use crate::policy::{Policy, Turn};
 
 pub(crate) const SERVER_NAME: &str = "rssh";
@@ -29,6 +32,8 @@ pub(crate) struct McpEndpoint {
     address: SocketAddr,
     token: Arc<str>,
     task: JoinHandle<()>,
+    bridge: Arc<Bridge>,
+    stop_accepting: CancellationToken,
 }
 
 impl McpEndpoint {
@@ -46,13 +51,16 @@ impl McpEndpoint {
             authority,
             token: token.clone(),
             initialized: AtomicBool::new(false),
-            bridge,
+            bridge: bridge.clone(),
         });
-        let task = tokio::spawn(serve(listener, service));
+        let stop_accepting = CancellationToken::new();
+        let task = tokio::spawn(serve(listener, service, stop_accepting.clone()));
         Ok(Self {
             address,
             token,
             task,
+            bridge,
+            stop_accepting,
         })
     }
 
@@ -74,7 +82,11 @@ impl McpEndpoint {
 
 impl Drop for McpEndpoint {
     fn drop(&mut self) {
-        self.task.abort();
+        if self.bridge.policy.transport_closed() {
+            self.stop_accepting.cancel();
+        } else {
+            self.task.abort();
+        }
     }
 }
 
@@ -86,42 +98,40 @@ struct Service {
     bridge: Arc<Bridge>,
 }
 
-async fn serve(listener: TcpListener, service: Arc<Service>) {
+async fn serve(listener: TcpListener, service: Arc<Service>, stop_accepting: CancellationToken) {
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
+            _ = stop_accepting.cancelled() => break,
             _ = connections.join_next(), if !connections.is_empty() => {},
             accepted = listener.accept(), if connections.len() < MAX_CONNECTIONS => {
-                let Ok((socket, _)) = accepted else { break };
+                let Ok((socket, _)) = accepted else { return };
                 connections.spawn(handle_connection(socket, service.clone()));
             }
         }
     }
+    drop(listener);
+    let _ = timeout(TRANSPORT_REPLY_GRACE, async {
+        while connections.join_next().await.is_some() {}
+    })
+    .await;
 }
 
 async fn handle_connection(socket: TcpStream, service: Arc<Service>) {
     let mut socket = BufReader::new(socket);
     let response = match timeout(IO_TIMEOUT, service.read_request(&mut socket)).await {
-        Ok(Ok(request)) if service.bridge.is_active() => service.rpc(request).await,
-        Ok(Ok(_)) => Response::empty(UNAUTHORIZED),
+        Ok(Ok(request)) => service.rpc(request).await,
         Ok(Err(status)) => Response::empty(status),
         Err(_) => Response::empty("408 Request Timeout"),
-    };
-    let response = if !service.bridge.is_active() {
-        Response::empty(UNAUTHORIZED)
-    } else if response
-        .turn
-        .as_ref()
-        .is_some_and(|turn| turn.cancellation.is_cancelled())
-    {
-        Response::empty("409 Conflict")
-    } else {
-        response
     };
     if matches!(
         timeout(
             IO_TIMEOUT,
-            response.write(socket.get_mut(), &service.bridge.policy)
+            response.write(socket.get_mut(), &service.bridge.policy, || {
+                service
+                    .bridge
+                    .record_transport_closed(AgentDiagnosticSource::Mcp);
+            })
         )
         .await,
         Ok(Ok(()))
@@ -147,6 +157,7 @@ const TOO_LARGE: Status = "413 Content Too Large";
 struct Incoming {
     body: Vec<u8>,
     supported_version: bool,
+    turn: Option<Turn>,
 }
 
 impl Service {
@@ -187,6 +198,9 @@ impl Service {
             &self.token,
             self.bridge.is_active(),
         )?;
+        // Capture the authorized prompt at the header boundary. A body delayed
+        // until the next prompt must not inherit that prompt's authority.
+        let turn = self.bridge.policy.turn(None).ok();
         if request.path != Some(PATH) {
             return Err("404 Not Found");
         }
@@ -244,6 +258,7 @@ impl Service {
         Ok(Incoming {
             body,
             supported_version,
+            turn,
         })
     }
 
@@ -313,21 +328,18 @@ impl Service {
                         rpc_error(id, -32602, "Expected arguments object"),
                     );
                 }
-                let call = match self.bridge.policy.turn(None) {
-                    Ok(turn) => {
+                let call = match request.turn {
+                    Some(turn) => {
                         let result = self.bridge.call_mcp(&turn, name, arguments).await;
                         response_turn = Some(turn);
                         result
                     }
-                    Err(error) => Err(error),
+                    None => Err(AcpError::Inactive),
                 };
                 match call {
                     Ok(result) => json!({"content": [{"type":"text", "text":result.to_string()}],
                         "structuredContent":result}),
-                    Err(error) => {
-                        json!({"content": [{"type":"text", "text":self.bridge.policy.redact(&error.to_string())}],
-                        "isError":true})
-                    }
+                    Err(error) => tool_error(&self.bridge.policy.redact(&error.to_string())),
                 }
             }
             "tools/list" | "tools/call" => {
@@ -475,7 +487,55 @@ impl Response {
         }
     }
 
-    async fn write(self, socket: &mut TcpStream, policy: &Policy) -> io::Result<()> {
+    async fn write(
+        mut self,
+        socket: &mut TcpStream,
+        policy: &Policy,
+        record_transport_close: impl FnOnce(),
+    ) -> io::Result<()> {
+        let Some(turn) = self.turn.as_ref() else {
+            return if policy.shutdown.is_cancelled() {
+                Self::empty(UNAUTHORIZED).send(socket).await
+            } else {
+                self.send(socket).await
+            };
+        };
+        let (header, body) = self.encode();
+        let mut pending_header = header.as_bytes();
+        let result = policy
+            .run(turn, async {
+                Ok(Self::send_encoded(socket, &mut pending_header, body.as_bytes()).await)
+            })
+            .await;
+        match result {
+            Ok(result) => return result,
+            // Once any header bytes were sent there is no room for a different reply.
+            Err(_) if pending_header.len() < header.len() => {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            Err(_) => {}
+        }
+        let denied_status = if policy.shutdown.is_cancelled() {
+            UNAUTHORIZED
+        } else {
+            "409 Conflict"
+        };
+        if policy.closed_transport_for(turn) {
+            record_transport_close();
+            if let Some(body) = &mut self.body {
+                body["result"] = tool_error(&AcpError::TransportClosed.to_string());
+            }
+            return self.send(socket).await;
+        }
+        Self::empty(denied_status).send(socket).await
+    }
+
+    async fn send(&self, socket: &mut TcpStream) -> io::Result<()> {
+        let (header, body) = self.encode();
+        Self::send_encoded(socket, &mut header.as_bytes(), body.as_bytes()).await
+    }
+
+    fn encode(&self) -> (String, String) {
         let content_type = if self.body.is_some() {
             "Content-Type: application/json\r\n"
         } else {
@@ -486,30 +546,33 @@ impl Response {
             METHOD_NOT_ALLOWED => "Allow: POST\r\n",
             _ => "",
         };
-        let body = self.body.map(|value| value.to_string()).unwrap_or_default();
+        let body = self.body.as_ref().map(Value::to_string).unwrap_or_default();
         let header = format!(
             "HTTP/1.1 {}\r\nConnection: close\r\nCache-Control: no-store\r\n\
             Content-Length: {}\r\n{content_type}{extra}\r\n",
             self.status,
             body.len()
         );
-        let send = async {
-            socket.write_all(header.as_bytes()).await?;
-            socket.write_all(body.as_bytes()).await?;
-            socket.shutdown().await
-        };
-        if let Some(turn) = self.turn {
-            return policy
-                .run(&turn, async { Ok(send.await) })
-                .await
-                .map_err(|_| io::Error::from(io::ErrorKind::Interrupted))?;
-        }
-        send.await
+        (header, body)
+    }
+
+    async fn send_encoded(
+        socket: &mut TcpStream,
+        header: &mut &[u8],
+        body: &[u8],
+    ) -> io::Result<()> {
+        socket.write_all_buf(header).await?;
+        socket.write_all(body).await?;
+        socket.shutdown().await
     }
 }
 
 fn rpc_error(id: Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0", "id":id, "error":{"code":code, "message":message}})
+}
+
+fn tool_error(message: &str) -> Value {
+    json!({"content": [{"type":"text", "text":message}], "isError":true})
 }
 
 const TOOL_NAMES: [&str; 7] = [
@@ -533,7 +596,11 @@ fn tools() -> [Value; 7] {
     [
         tool(
             TOOL_NAMES[0],
-            "Run a command on the bound SSH host in a separate channel.",
+            "Run a non-interactive command on the bound SSH host in a separate channel. \
+             On failure check both stdout and stderr and show the full server error to the user. \
+             Gateways may report errors on stdout. If routing requires a composite login, suggest \
+             reconnecting with username/server/account or use rssh_terminal_stage followed by \
+             rssh_terminal_snapshot after the user runs the command on the target.",
             json!({"command":text,"cwd":text,"max_bytes":max_bytes,
                 "timeout_secs":{"type":"integer","minimum":1,"maximum":1800,"default":30}}),
             &["command"],
@@ -688,16 +755,17 @@ mod tests {
         policy.finish_turn(&old_turn, StopReason::Cancelled);
         policy.start_turn().unwrap();
 
-        assert_eq!(
-            response
-                .write(&mut server, &policy)
-                .await
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::Interrupted
-        );
+        response
+            .write(&mut server, &policy, || {
+                panic!("unexpected transport close")
+            })
+            .await
+            .unwrap();
         drop(server);
-        let mut received = Vec::new();
-        assert_eq!(client.read_to_end(&mut received).await.unwrap(), 0);
+        let mut received = String::new();
+        client.read_to_string(&mut received).await.unwrap();
+        let (header, body) = received.split_once("\r\n\r\n").unwrap();
+        assert!(header.starts_with("HTTP/1.1 409 Conflict\r\n"));
+        assert!(body.is_empty());
     }
 }

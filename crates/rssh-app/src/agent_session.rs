@@ -14,8 +14,11 @@ use rssh_acp::{
     ApprovalRequest, ContentBlock, SessionBinding, SessionModelCatalog, TargetBinding,
     TerminalBridge, TerminalSnapshotResult, TerminalSnapshotScope, ToolCallStatus,
 };
+use rssh_config::diagnostics::{
+    self, AgentDiagnosticEvent, AgentDiagnosticSource, AgentDiagnosticStatus, DiagnosticEvent,
+};
 use rssh_config::{AgentIsolationMode, AgentProfile, KeyringCredentialStore};
-use rssh_ssh::SshTransport;
+use rssh_ssh::{SshTransport, TransportDiagnostics};
 use rssh_terminal::{TerminalEngine, format_paste};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
@@ -130,9 +133,39 @@ pub(crate) enum AgentEntry {
 }
 
 struct AgentRun {
-    id: u64,
+    diagnostics: AgentRunDiagnostics,
+    reported_phase: Option<AgentDiagnosticStatus>,
     bridge: Arc<PaneTerminalBridge>,
     handle: Option<AcpSessionHandle>,
+}
+
+#[derive(Clone)]
+struct AgentRunDiagnostics {
+    transport_id: u64,
+    transport: Option<TransportDiagnostics>,
+    pane_generation: u64,
+    agent_run_id: u64,
+}
+
+impl AgentRunDiagnostics {
+    fn event(&self, status: AgentDiagnosticStatus) -> DiagnosticEvent {
+        DiagnosticEvent::Agent(AgentDiagnosticEvent {
+            transport_id: self.transport_id,
+            transport_elapsed_ms: self
+                .transport
+                .as_ref()
+                .map(TransportDiagnostics::elapsed_ms),
+            pane_generation: self.pane_generation,
+            agent_run_id: self.agent_run_id,
+            source: AgentDiagnosticSource::AgentSession,
+            status,
+        })
+    }
+
+    async fn closed_after(self, cleanup: impl Future<Output = ()>) -> DiagnosticEvent {
+        cleanup.await;
+        self.event(AgentDiagnosticStatus::Closed)
+    }
 }
 
 pub(crate) struct AgentSession {
@@ -147,6 +180,7 @@ pub(crate) struct AgentSession {
     pub(crate) errors: Vec<String>,
     discovered_models: HashMap<Uuid, SessionModelCatalog>,
     run: Option<AgentRun>,
+    transport_diagnostics: Option<TransportDiagnostics>,
     closing: Vec<JoinHandle<()>>,
     turn_start: usize,
 }
@@ -165,6 +199,7 @@ impl Default for AgentSession {
             errors: Vec::new(),
             discovered_models: HashMap::new(),
             run: None,
+            transport_diagnostics: None,
             closing: Vec::new(),
             turn_start: 0,
         }
@@ -174,6 +209,10 @@ impl Default for AgentSession {
 impl AgentSession {
     pub(crate) fn target(&self) -> Option<&TargetBinding> {
         self.run.as_ref().map(|run| &run.bridge.target)
+    }
+
+    pub(crate) fn transport_diagnostics(&self) -> Option<&TransportDiagnostics> {
+        self.transport_diagnostics.as_ref()
     }
 
     pub(crate) fn discovered_models(&self, profile_id: Uuid) -> Option<&SessionModelCatalog> {
@@ -193,14 +232,24 @@ impl AgentSession {
         self.run.as_ref()?.handle.as_ref()
     }
 
+    fn is_current_run(&self, id: u64) -> bool {
+        self.run
+            .as_ref()
+            .is_some_and(|run| run.diagnostics.agent_run_id == id)
+    }
+
     fn close(&mut self) {
         if let Some(run) = self.run.take() {
             run.bridge.live.store(false, Ordering::Release);
+            let run_diagnostics = run.diagnostics;
             if let Some(handle) = run.handle {
                 handle.invalidate_and_close();
                 self.closing.retain(|task| !task.is_finished());
-                self.closing
-                    .push(runtime().spawn(async move { handle.wait_closed().await }));
+                self.closing.push(runtime().spawn(async move {
+                    diagnostics::record(run_diagnostics.closed_after(handle.wait_closed()).await);
+                }));
+            } else {
+                diagnostics::record(run_diagnostics.event(AgentDiagnosticStatus::Closed));
             }
         }
         self.state = AcpSessionState::Closed;
@@ -208,6 +257,51 @@ impl AgentSession {
         self.model_catalog = None;
         self.chips.clear();
         self.expire_cards();
+    }
+
+    fn diagnostic_phase(&self) -> AgentDiagnosticStatus {
+        match self.state {
+            AcpSessionState::Starting => AgentDiagnosticStatus::Starting,
+            AcpSessionState::Ready => AgentDiagnosticStatus::Idle,
+            AcpSessionState::Cancelling => AgentDiagnosticStatus::Cancelling,
+            AcpSessionState::Closed => AgentDiagnosticStatus::Closed,
+            AcpSessionState::Running => {
+                let turn_entries = &self.entries[self.turn_start..];
+                if turn_entries.iter().any(|entry| {
+                    matches!(
+                        entry,
+                        AgentEntry::Approval {
+                            status: ApprovalStatus::Pending,
+                            ..
+                        }
+                    )
+                }) {
+                    AgentDiagnosticStatus::WaitingApproval
+                } else if turn_entries.iter().any(|entry| {
+                    matches!(
+                        entry,
+                        AgentEntry::Tool {
+                            status: Some(ToolCallStatus::InProgress),
+                            ..
+                        }
+                    )
+                }) {
+                    AgentDiagnosticStatus::RunningTool
+                } else {
+                    AgentDiagnosticStatus::WaitingModel
+                }
+            }
+        }
+    }
+
+    fn report_diagnostic_phase(&mut self) {
+        let phase = self.diagnostic_phase();
+        if let Some(run) = &mut self.run
+            && run.reported_phase != Some(phase)
+        {
+            run.reported_phase = Some(phase);
+            diagnostics::record(run.diagnostics.event(phase));
+        }
     }
 
     fn expire_cards(&mut self) {
@@ -274,6 +368,13 @@ impl AgentSession {
     }
 
     fn apply(&mut self, event: AcpUiEvent) {
+        let phase_may_change = matches!(
+            &event,
+            AcpUiEvent::StateChanged(_)
+                | AcpUiEvent::ToolCallUpdated { .. }
+                | AcpUiEvent::ApprovalRequested(_)
+                | AcpUiEvent::ApprovalResolved { .. }
+        );
         match event {
             AcpUiEvent::StateChanged(state) => self.state = state,
             AcpUiEvent::ModelsUpdated(catalog) => {
@@ -364,6 +465,9 @@ impl AgentSession {
             AcpUiEvent::TurnFinished { .. }
             | AcpUiEvent::ApprovalRequested(_)
             | AcpUiEvent::StageCommandReady { .. } => {}
+        }
+        if phase_may_change {
+            self.report_diagnostic_phase();
         }
     }
 }
@@ -623,6 +727,7 @@ impl AppView {
         self.agent.errors.clear();
         self.agent.stderr.clear();
         self.agent.turn_start = 0;
+        self.agent.transport_diagnostics = None;
         self.agent_drawer_ui.reset_session(window, cx);
         cx.notify();
 
@@ -642,14 +747,24 @@ impl AppView {
             pane.session.terminal.lock().clone(),
         ));
         let id = self.next_id();
+        let transport_diagnostics = transport.diagnostics();
+        let transport_id = transport_diagnostics.id().get();
         self.agent.profile_id = Some(profile.id);
         self.agent.isolation = isolation;
         self.agent.state = AcpSessionState::Starting;
+        self.agent.transport_diagnostics = Some(transport_diagnostics.clone());
         self.agent.run = Some(AgentRun {
-            id,
+            diagnostics: AgentRunDiagnostics {
+                transport_id,
+                transport: Some(transport_diagnostics),
+                pane_generation: target.generation,
+                agent_run_id: id,
+            },
+            reported_phase: None,
             bridge: bridge.clone(),
             handle: None,
         });
+        self.agent.report_diagnostic_phase();
         let auto_approve_remote_reads = self.settings.agent_auto_approve_remote_reads;
 
         cx.spawn_in(window, async move |app, cx| {
@@ -680,16 +795,19 @@ impl AppView {
                         match secrets {
                             Ok(secret_env) => {
                                 let _runtime = runtime().enter();
-                                let (handle, events) = AcpSessionHandle::start(AcpSessionConfig {
-                                    profile,
-                                    secret_env,
-                                    isolation_mode: isolation,
-                                    hybrid_local_cwd: local_dir,
-                                    auto_approve_remote_reads,
-                                    target,
-                                    transport,
-                                    terminal_bridge: bridge,
-                                });
+                                let (handle, events) = AcpSessionHandle::start_with_diagnostics(
+                                    AcpSessionConfig {
+                                        profile,
+                                        secret_env,
+                                        isolation_mode: isolation,
+                                        hybrid_local_cwd: local_dir,
+                                        auto_approve_remote_reads,
+                                        target,
+                                        transport,
+                                        terminal_bridge: bridge,
+                                    },
+                                    id,
+                                );
                                 app.agent.run.as_mut().unwrap().handle = Some(handle);
                                 Some(events)
                             }
@@ -767,7 +885,7 @@ impl AppView {
     }
 
     fn agent_run_is_current(&mut self, id: u64) -> bool {
-        self.agent.run.as_ref().is_some_and(|run| run.id == id) && self.revalidate_agent_session()
+        self.agent.is_current_run(id) && self.revalidate_agent_session()
     }
 
     fn agent_start_failed(&mut self, id: u64, error: String, cx: &mut Context<Self>) {
@@ -853,6 +971,7 @@ impl AppView {
         self.agent.entries.push(AgentEntry::User { text, contexts });
         self.agent.turn_start = self.agent.entries.len();
         self.agent.state = AcpSessionState::Running;
+        self.agent.report_diagnostic_phase();
         self.agent_drawer_ui.close_model_picker();
         self.agent_drawer_ui.follow_timeline();
         cx.notify();
@@ -873,6 +992,7 @@ impl AppView {
                         Ok(()) => {
                             self.agent.state = AcpSessionState::Cancelling;
                             self.agent.expire_cards();
+                            self.agent.report_diagnostic_phase();
                         }
                         Err(error) => self.show_toast(error.to_string(), None, cx),
                     }
@@ -907,6 +1027,7 @@ impl AppView {
             _ => ApprovalStatus::Expired,
         };
         *self.agent.approval_status(request_id).unwrap() = status;
+        self.agent.report_diagnostic_phase();
         cx.notify();
     }
 
@@ -1016,6 +1137,32 @@ mod tests {
         }
     }
 
+    fn test_run(id: u64, bridge: Arc<PaneTerminalBridge>) -> AgentRun {
+        AgentRun {
+            diagnostics: AgentRunDiagnostics {
+                transport_id: 10 + id,
+                transport: None,
+                pane_generation: bridge.target.generation,
+                agent_run_id: id,
+            },
+            reported_phase: None,
+            bridge,
+            handle: None,
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    impl AgentSession {
+        pub(crate) fn bind_for_test(&mut self, target: TargetBinding, terminal: TerminalEngine) {
+            self.open = true;
+            self.state = AcpSessionState::Ready;
+            self.run = Some(test_run(
+                1,
+                Arc::new(PaneTerminalBridge::new(target, terminal)),
+            ));
+        }
+    }
+
     #[test]
     fn confirmed_model_changes_keep_the_bound_run_history_and_approval() {
         let bridge = Arc::new(PaneTerminalBridge::new(
@@ -1026,11 +1173,7 @@ mod tests {
         let mut agent = AgentSession::default();
         agent.profile_id = Some(id);
         agent.state = AcpSessionState::Ready;
-        agent.run = Some(AgentRun {
-            id: 7,
-            bridge: bridge.clone(),
-            handle: None,
-        });
+        agent.run = Some(test_run(7, bridge.clone()));
         let binding = SessionBinding {
             target: bridge.target.clone(),
             agent_session_id: "agent-1".into(),
@@ -1062,7 +1205,7 @@ mod tests {
         assert_eq!(agent.model_catalog.as_ref(), Some(&changed));
         assert_eq!(agent.discovered_models(id), Some(&changed));
         assert_eq!(agent.state, AcpSessionState::Ready);
-        assert_eq!(agent.run.as_ref().unwrap().id, 7);
+        assert!(agent.is_current_run(7));
         assert_eq!(agent.target(), Some(&binding.target));
         assert!(Arc::ptr_eq(&agent.run.as_ref().unwrap().bridge, &bridge));
         assert!(
@@ -1087,6 +1230,110 @@ mod tests {
         }));
         assert!(agent.model_catalog.is_none());
         assert_eq!(agent.discovered_models(id), Some(&changed));
+    }
+
+    #[test]
+    fn running_phase_tracks_current_turn_tool_and_approval_states() {
+        let mut agent = AgentSession::default();
+        agent.apply(AcpUiEvent::StateChanged(AcpSessionState::Ready));
+        assert_eq!(agent.diagnostic_phase(), AgentDiagnosticStatus::Idle);
+
+        agent.entries.push(AgentEntry::Tool {
+            id: "previous".into(),
+            title: "Previous tool".into(),
+            status: Some(ToolCallStatus::InProgress),
+        });
+        agent.turn_start = agent.entries.len();
+        agent.apply(AcpUiEvent::StateChanged(AcpSessionState::Running));
+        assert_eq!(
+            agent.diagnostic_phase(),
+            AgentDiagnosticStatus::WaitingModel
+        );
+
+        agent.apply(AcpUiEvent::ToolCallUpdated {
+            tool_call_id: "current".into(),
+            title: Some("Current tool".into()),
+            status: Some(ToolCallStatus::InProgress),
+        });
+        assert_eq!(agent.diagnostic_phase(), AgentDiagnosticStatus::RunningTool);
+
+        agent.entries.push(AgentEntry::Approval {
+            request: ApprovalRequest {
+                request_id: 1,
+                binding: SessionBinding {
+                    target: target(1),
+                    agent_session_id: "agent-1".into(),
+                },
+                scope: ApprovalScope::Local,
+                tool_name: "Current tool".into(),
+                description: "Approve the current tool".into(),
+            },
+            status: ApprovalStatus::Pending,
+        });
+        assert_eq!(
+            agent.diagnostic_phase(),
+            AgentDiagnosticStatus::WaitingApproval
+        );
+
+        agent.apply(AcpUiEvent::ApprovalResolved {
+            request_id: 1,
+            decision: ApprovalDecision::AllowOnce,
+        });
+        assert_eq!(agent.diagnostic_phase(), AgentDiagnosticStatus::RunningTool);
+
+        agent.apply(AcpUiEvent::ToolCallUpdated {
+            tool_call_id: "current".into(),
+            title: None,
+            status: Some(ToolCallStatus::Completed),
+        });
+        assert_eq!(
+            agent.diagnostic_phase(),
+            AgentDiagnosticStatus::WaitingModel
+        );
+    }
+
+    #[tokio::test]
+    async fn delayed_cleanup_keeps_closed_run_ids_and_the_new_ui_state() {
+        let mut agent = AgentSession::default();
+        let old_bridge = Arc::new(PaneTerminalBridge::new(
+            target(21),
+            TerminalEngine::new(80, 24),
+        ));
+        let old_run = test_run(41, old_bridge);
+        let old_diagnostics = old_run.diagnostics.clone();
+        agent.run = Some(old_run);
+        let (finish, cleanup) = tokio::sync::oneshot::channel();
+        let delayed = tokio::spawn(old_diagnostics.closed_after(async { cleanup.await.unwrap() }));
+
+        agent.close();
+        let new_bridge = Arc::new(PaneTerminalBridge::new(
+            target(22),
+            TerminalEngine::new(80, 24),
+        ));
+        agent.run = Some(test_run(42, new_bridge));
+        agent.apply(AcpUiEvent::StateChanged(AcpSessionState::Ready));
+        agent.apply(AcpUiEvent::AgentMessageChunk("New run".into()));
+        assert!(!delayed.is_finished());
+        finish.send(()).unwrap();
+
+        let DiagnosticEvent::Agent(event) = delayed.await.unwrap() else {
+            panic!("expected an Agent cleanup event");
+        };
+        assert_eq!(
+            (
+                event.transport_id,
+                event.pane_generation,
+                event.agent_run_id
+            ),
+            (51, 21, 41)
+        );
+        assert!(matches!(event.source, AgentDiagnosticSource::AgentSession));
+        assert_eq!(event.transport_elapsed_ms, None);
+        assert_eq!(event.status, AgentDiagnosticStatus::Closed);
+        assert!(!agent.is_current_run(event.agent_run_id));
+        assert!(agent.is_current_run(42));
+        assert_eq!(agent.state, AcpSessionState::Ready);
+        assert!(matches!(&agent.entries[..], [AgentEntry::Message(text)] if text == "New run"));
     }
 
     #[test]
@@ -1148,11 +1395,7 @@ mod tests {
                 agent_session_id: "agent-1".into(),
             };
             let mut agent = AgentSession::default();
-            agent.run = Some(AgentRun {
-                id: 1,
-                bridge: bridge.clone(),
-                handle: None,
-            });
+            agent.run = Some(test_run(1, bridge.clone()));
             agent.state = AcpSessionState::Running;
             agent.isolation = AgentIsolationMode::Hybrid;
             let profile_id = Uuid::new_v4();

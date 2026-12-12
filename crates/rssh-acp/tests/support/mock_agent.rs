@@ -242,6 +242,9 @@ impl<R: BufRead, W: Write> MockAgent<R, W> {
                 }
                 op => panic!("unknown mock operation {op}"),
             };
+            if let Some(path) = step["result_path"].as_str() {
+                std::fs::write(path, serde_json::to_vec(&result).unwrap()).unwrap();
+            }
             results.push(result);
         }
         self.update(

@@ -10,6 +10,7 @@ use agent_client_protocol::{
     Agent, Builder, ByteStreams, Client, ConnectionTo, PreparedRequest, UntypedMessage,
 };
 use parking_lot::Mutex;
+use rssh_config::diagnostics::AgentDiagnosticSource;
 use rssh_config::{AgentAdapterKind, AgentIsolationMode, AgentProfile};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
@@ -18,7 +19,7 @@ use tokio_util::compat::{TokioAsyncReadCompatExt as _, TokioAsyncWriteCompatExt 
 use tokio_util::sync::CancellationToken;
 use tracing::instrument::WithSubscriber as _;
 
-use crate::bridge::Bridge;
+use crate::bridge::{Bridge, RunDiagnostics, TRANSPORT_REPLY_GRACE};
 use crate::mcp::McpEndpoint;
 use crate::policy::{Policy, Turn};
 use crate::process::AgentProcess;
@@ -52,6 +53,26 @@ pub struct AcpSessionHandle {
 
 impl AcpSessionHandle {
     pub fn start(config: AcpSessionConfig) -> (Self, async_channel::Receiver<AcpUiEvent>) {
+        Self::start_inner(config, None)
+    }
+
+    /// Start a session whose diagnostic events are correlated with an application agent run.
+    pub fn start_with_diagnostics(
+        config: AcpSessionConfig,
+        agent_run_id: u64,
+    ) -> (Self, async_channel::Receiver<AcpUiEvent>) {
+        let diagnostics = RunDiagnostics {
+            transport_id: config.transport.id().get(),
+            pane_generation: config.target.generation,
+            agent_run_id,
+        };
+        Self::start_inner(config, Some(diagnostics))
+    }
+
+    fn start_inner(
+        config: AcpSessionConfig,
+        diagnostics: Option<RunDiagnostics>,
+    ) -> (Self, async_channel::Receiver<AcpUiEvent>) {
         let (events, receive) = async_channel::bounded(1024);
         let (commands, incoming) = async_channel::bounded(1);
         let closing = CancellationToken::new();
@@ -65,6 +86,7 @@ impl AcpSessionHandle {
             policy,
             config.transport,
             config.terminal_bridge,
+            diagnostics,
         ));
         let handle = Self {
             bridge: bridge.clone(),
@@ -318,11 +340,18 @@ async fn run_session(
         .with_subscriber(tracing::subscriber::NoSubscriber::default());
     let mut last_stderr = String::new();
     let result = {
-        tokio::pin!(connection);
+        let transport_closed = bridge.wait_transport_close();
+        tokio::pin!(connection, transport_closed);
         loop {
             tokio::select! {
                 biased;
-                _ = bridge.policy.shutdown.cancelled() => break Ok(()),
+                _ = bridge.policy.shutdown.cancelled() => {
+                    if bridge.policy.transport_closed() {
+                        let _ = timeout(TRANSPORT_REPLY_GRACE, &mut connection).await;
+                    }
+                    break Ok(());
+                }
+                _ = &mut transport_closed => {}
                 result = &mut connection => break result.map_err(protocol_error).and_then(|result| result),
                 exit = process.wait() => break Err(AcpError::Protocol(match exit {
                     Ok(status) => format!("Agent process exited ({status})"),
@@ -442,7 +471,9 @@ async fn drive_session(
         let response = tokio::select! {
             biased;
             _ = prompt.turn.cancellation.cancelled() => {
-                cx.send_notification(acp::CancelNotification::new(session_id.clone())).map_err(protocol_error)?;
+                if !bridge.policy.closed_transport_for(&prompt.turn) {
+                    cx.send_notification(acp::CancelNotification::new(session_id.clone())).map_err(protocol_error)?;
+                }
                 timeout(CANCEL_TIMEOUT, &mut response).await.map_err(|_| AcpError::Timeout("ACP cancellation"))?
             }
             response = &mut response => response,
@@ -660,7 +691,9 @@ fn remote_context(binding: &SessionBinding, mode: AgentIsolationMode) -> String 
         }
     };
     format!(
-        "RSSH remote target (JSON): {metadata}\n{boundaries}\nRemote execution, writing and terminal staging require approval. Staging creates a preview for the user to send manually."
+        "RSSH remote target (JSON): {metadata}\n{boundaries}\nRemote execution, writing and terminal staging require approval. Staging creates a preview for the user to send manually.\n\
+         Separate SSH commands may not inherit the interactive terminal's gateway selection. \
+         On failure, check both stdout and stderr and report the server error and any routing hint."
     )
 }
 
@@ -706,6 +739,9 @@ fn dispatch_request(
         {
             if permission {
                 let _ = reply.respond(cancelled_permission());
+            } else if bridge.policy.closed_transport_for(&turn) {
+                bridge.record_transport_closed(AgentDiagnosticSource::NativeAcp);
+                let _ = reply.respond_with_error(AcpError::TransportClosed.into());
             } else {
                 let _ = reply.respond_with_error(AcpError::Inactive.into());
             }

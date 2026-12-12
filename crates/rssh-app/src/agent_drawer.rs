@@ -18,13 +18,14 @@ use rssh_acp::{
     AcpSessionState, ApprovalDecision, ApprovalRequest, ApprovalScope, ModelOption, SessionBinding,
     SessionModelCatalog, TargetBinding, ToolCallStatus,
 };
-use rssh_config::{AgentAdapterKind, AgentIsolationMode, AgentProfile, ThemeChoice};
-use rssh_ssh::ConnectionPhase;
+use rssh_config::{AgentAdapterKind, AgentIsolationMode, AgentProfile, ThemeChoice, diagnostics};
+use rssh_ssh::{ConnectionPhase, DisconnectSummary, TransportDiagnostics};
 
 use crate::{
     AppView,
     agent_session::{AgentContextKind, AgentEntry, ApprovalStatus, StageStatus},
-    folder_picker,
+    display_path, folder_picker,
+    layout::PaneId,
     shell::phase_label,
     theme::RsshTokens,
 };
@@ -46,6 +47,9 @@ enum DrawerPopup {
 
 pub(crate) struct AgentDrawerUi {
     prompt: Entity<TextareaState>,
+    prompt_label: Option<String>,
+    pub(crate) focus: FocusHandle,
+    width_limit: f32,
     local_directory: Entity<InputState>,
     scroll: ScrollHandle,
     pub(crate) timeline_focus: FocusHandle,
@@ -66,6 +70,9 @@ pub(crate) struct AgentDrawerUi {
 impl AgentDrawerUi {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<AppView>) -> Self {
         Self {
+            prompt_label: None,
+            focus: cx.focus_handle(),
+            width_limit: MAX_WIDTH,
             prompt: cx.new(|cx| {
                 TextareaState::new(window, cx)
                     .placeholder("Ask agent about this terminal…")
@@ -165,6 +172,7 @@ impl AppView {
     }
 
     pub(crate) fn toggle_agent_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.shell.rail_popup = false;
         self.agent.open = !self.agent.open;
         if self.agent.open {
             if self.agent.entries.is_empty() {
@@ -173,7 +181,7 @@ impl AppView {
             self.focus_agent_draft(window, cx);
         } else {
             self.agent_drawer_ui.close_popups();
-            self.finish_agent_resize(window, cx);
+            self.finish_agent_resize(cx);
             self.focus_workspace(window, cx);
         }
         cx.notify();
@@ -319,19 +327,44 @@ impl AppView {
         }
     }
 
-    pub(crate) fn render_agent_drawer(&self, window: &Window, cx: &mut Context<Self>) -> Div {
-        let tokens = RsshTokens::new(self.settings.theme);
-        let width = self
-            .agent_drawer_ui
+    pub(crate) fn agent_drawer_width(&mut self, viewport: f32, terminal: f32) -> f32 {
+        if !self.agent.open {
+            return 0.;
+        }
+        self.agent_drawer_ui.width_limit = (viewport - terminal).clamp(MIN_WIDTH, MAX_WIDTH);
+        self.agent_drawer_ui
             .resize
             .as_ref()
             .and_then(|resize| resize.preview)
             .unwrap_or_else(|| self.settings.clamped_agent_drawer_width())
-            .min(self.agent_drawer_max_width(window));
+            .min(self.agent_drawer_ui.width_limit)
+    }
+
+    pub(crate) fn render_agent_drawer(
+        &mut self,
+        width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let tokens = RsshTokens::new(self.settings.theme);
         let target = self.agent_target();
         let active = self.active_agent_target();
+        let label = target
+            .as_ref()
+            .map(|target| self.pane_label(PaneId(target.pane_id)));
+        if self.agent_drawer_ui.prompt_label != label {
+            let hint = label.as_ref().map_or_else(
+                || "Ask agent about this terminal…".to_owned(),
+                |name| format!("Ask about {name}…"),
+            );
+            self.agent_drawer_ui
+                .prompt
+                .update(cx, |prompt, cx| prompt.set_placeholder(hint, window, cx));
+            self.agent_drawer_ui.prompt_label = label;
+        }
         let popup = self.agent_drawer_popup(active.as_ref());
         div()
+            .track_focus(&self.agent_drawer_ui.focus)
             .relative()
             .flex()
             .flex_col()
@@ -354,24 +387,15 @@ impl AppView {
                         body.child(self.render_agent_drawer_popup(popup, tokens, cx))
                     }),
             )
-            .child(self.agent_composer(target.is_some(), tokens, cx))
+            .child(self.agent_composer(target.as_ref(), active.as_ref(), width, tokens, cx))
             .child(self.agent_resizer(width, tokens, cx))
     }
 
-    fn agent_drawer_max_width(&self, window: &Window) -> f32 {
-        let rail_width = if self.settings.sidebar_visible && !self.focus_mode {
-            self.session_rail_width()
-        } else {
-            0.
-        };
-        (f32::from(window.viewport_size().width) - rail_width).clamp(MIN_WIDTH, MAX_WIDTH)
-    }
-
-    fn finish_agent_resize(&mut self, window: &Window, cx: &mut Context<Self>) {
+    fn finish_agent_resize(&mut self, cx: &mut Context<Self>) {
         let Some(resize) = self.agent_drawer_ui.resize.take() else {
             return;
         };
-        let max_width = self.agent_drawer_max_width(window);
+        let max_width = self.agent_drawer_ui.width_limit;
         if let Some(width) = resize.preview.map(|width| width.min(max_width))
             && width != self.settings.clamped_agent_drawer_width().min(max_width)
         {
@@ -408,8 +432,8 @@ impl AppView {
             )
             .on_drag(DrawerDrag, |_, _, _, cx| cx.new(|_| DrawerDrag))
             .on_drag_move(
-                cx.listener(|app, event: &DragMoveEvent<DrawerDrag>, window, cx| {
-                    let max_width = app.agent_drawer_max_width(window);
+                cx.listener(|app, event: &DragMoveEvent<DrawerDrag>, _, cx| {
+                    let max_width = app.agent_drawer_ui.width_limit;
                     let preferred = app.settings.clamped_agent_drawer_width().min(max_width);
                     if let Some(resize) = &mut app.agent_drawer_ui.resize {
                         let delta = f32::from(event.event.position.x - resize.start_x);
@@ -422,9 +446,9 @@ impl AppView {
                     }
                 }),
             )
-            .capture_any_mouse_up(cx.listener(|app, event: &MouseUpEvent, window, cx| {
+            .capture_any_mouse_up(cx.listener(|app, event: &MouseUpEvent, _, cx| {
                 if event.button == MouseButton::Left {
-                    app.finish_agent_resize(window, cx);
+                    app.finish_agent_resize(cx);
                 }
             }))
             .child(
@@ -1277,7 +1301,17 @@ impl AppView {
     }
 
     fn agent_timeline(&self, t: RsshTokens, cx: &Context<Self>) -> impl gpui_kit::IntoElement {
-        let has_diagnostics = !self.agent.stderr.is_empty() || !self.agent.errors.is_empty();
+        let pane = self.active_pane().and_then(|id| self.panes.get(&id));
+        let agent_transport = self.agent.transport_diagnostics();
+        let transport_diagnostics =
+            agent_transport.or_else(|| pane?.session.transport_diagnostics());
+        let has_diagnostics = agent_transport.is_some()
+            || !self.agent.entries.is_empty()
+            || !self.agent.stderr.is_empty()
+            || !self.agent.errors.is_empty()
+            || transport_diagnostics
+                .is_some_and(|transport| transport.disconnect_summary().is_some())
+            || pane.is_some_and(|pane| pane.session.disconnect_reason().is_some());
         let speaker = self
             .agent_profile()
             .map_or("Agent", |profile| profile.name.as_str());
@@ -1316,7 +1350,7 @@ impl AppView {
                 self.agent_timeline_entry(index, entry, turn_speaker, t, cx)
             }))
             .when(has_diagnostics, |timeline| {
-                timeline.child(self.agent_diagnostics(t, cx))
+                timeline.child(self.agent_diagnostics(transport_diagnostics, t, cx))
             })
     }
 
@@ -1869,7 +1903,12 @@ impl AppView {
             )
     }
 
-    fn agent_diagnostics(&self, t: RsshTokens, cx: &Context<Self>) -> Div {
+    fn agent_diagnostics(
+        &self,
+        transport_diagnostics: Option<&TransportDiagnostics>,
+        t: RsshTokens,
+        cx: &Context<Self>,
+    ) -> Div {
         let expanded = self.agent_drawer_ui.show_diagnostics;
         let error_count = self.agent.errors.len();
         let text_order = self.agent.entries.len() as u64 * 2;
@@ -1954,10 +1993,88 @@ impl AppView {
                         .overflow_y_scroll(),
                     )
                 })
+                .when_some(transport_diagnostics, |card, diagnostics| {
+                    let text = transport_diagnostic_text(
+                        diagnostics.id().get(),
+                        diagnostics.disconnect_summary(),
+                    );
+                    card.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_1()
+                            .child(
+                                small_selectable_text(
+                                    "agent-transport-diagnostic-text",
+                                    text.clone(),
+                                    text_order + error_count as u64 + 1,
+                                    t.text_primary,
+                                )
+                                .flex_1()
+                                .min_w_0(),
+                            )
+                            .child(timeline_copy_button(
+                                "agent-copy-transport-diagnostic",
+                                "Copy transport diagnostics",
+                                move |_| Some(text.clone()),
+                                t,
+                                cx,
+                            )),
+                    )
+                })
+                .when_some(diagnostics::log_path().ok(), |card, path| {
+                    let display = display_path(path.clone());
+                    let reveal = path.clone();
+                    card.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_1()
+                            .child(
+                                small_selectable_text(
+                                    "agent-diagnostic-log-path",
+                                    format!("Diagnostic log\n{}", display.display()),
+                                    text_order + error_count as u64 + 2,
+                                    t.text_primary,
+                                )
+                                .flex_1()
+                                .min_w_0(),
+                            )
+                            .child(
+                                icon_button("agent-copy-log-path", IconName::Copy, "Copy log path")
+                                    .on_click(cx.listener(move |app, _, _, cx| {
+                                        app.copy_path(path.clone(), cx);
+                                        app.show_toast("Copied to clipboard".into(), None, cx);
+                                    })),
+                            )
+                            .child(
+                                icon_button(
+                                    "agent-reveal-diagnostic-log",
+                                    IconName::FolderOpen,
+                                    "Reveal diagnostic log",
+                                )
+                                .on_click(cx.listener(
+                                    move |app, _, _, cx| {
+                                        app.reveal_path(reveal.clone(), cx);
+                                    },
+                                )),
+                            ),
+                    )
+                })
             })
     }
 
-    fn agent_composer(&self, has_target: bool, t: RsshTokens, cx: &Context<Self>) -> Div {
+    fn agent_composer(
+        &self,
+        target: Option<&TargetBinding>,
+        active: Option<&TargetBinding>,
+        width: f32,
+        t: RsshTokens,
+        cx: &Context<Self>,
+    ) -> Div {
+        let has_target = target.is_some();
         let chips = &self.agent.chips;
         div()
             .flex()
@@ -1969,6 +2086,42 @@ impl AppView {
             .border_t_1()
             .border_color(t.border_subtle)
             .bg(t.bg_sidebar)
+            .when_some(
+                target.filter(|bound| Some(*bound) != active),
+                |composer, bound| {
+                    let bound = bound.clone();
+                    let pane = PaneId(bound.pane_id);
+                    let label = self.pane_label(pane);
+                    let details =
+                        format!("{label} · {} · Pane {}", endpoint(&bound), bound.pane_id);
+                    composer.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(11.5))
+                                    .text_color(t.text_secondary)
+                                    .child(format!("Bound to {label}")),
+                            )
+                            .child(
+                                small_button("agent-go-to-pane", "Go to pane")
+                                    .tooltip(details)
+                                    .on_click(cx.listener(move |app, _, window, cx| {
+                                        if app.agent.target() == Some(&bound)
+                                            && app.agent_target().as_ref() == Some(&bound)
+                                        {
+                                            app.select_pane(pane, window, cx);
+                                        }
+                                    })),
+                            ),
+                    )
+                },
+            )
             .when(!chips.is_empty(), |composer| {
                 composer.child(div().flex().flex_wrap().gap_1().children(
                     chips.iter().enumerate().map(|(index, chip)| {
@@ -2018,11 +2171,17 @@ impl AppView {
                             .disabled(!has_target)
                             .aria_label("Agent message"),
                     )
-                    .child(self.agent_composer_toolbar(has_target, t, cx)),
+                    .child(self.agent_composer_toolbar(has_target, width, t, cx)),
             )
     }
 
-    fn agent_composer_toolbar(&self, has_target: bool, t: RsshTokens, cx: &Context<Self>) -> Div {
+    fn agent_composer_toolbar(
+        &self,
+        has_target: bool,
+        width: f32,
+        t: RsshTokens,
+        cx: &Context<Self>,
+    ) -> Div {
         let state = self.agent.state;
         let busy = matches!(state, AcpSessionState::Starting | AcpSessionState::Running);
         let can_send = has_target
@@ -2035,26 +2194,38 @@ impl AppView {
                 .trim()
                 .is_empty();
         let attach_style = ButtonCustomVariant::new(cx)
-            .foreground(t.text_muted)
+            .foreground(t.text_secondary)
             .hover_foreground(t.text_primary)
             .hover(t.bg_hover)
             .active(t.bg_active);
         let attachments = [
             (
                 "agent-attach-selection",
-                "+ Sel",
+                if width >= 400. {
+                    "+ Selection"
+                } else {
+                    "+ Sel"
+                },
                 "Attach terminal selection",
                 AgentContextKind::Selection,
             ),
             (
                 "agent-attach-visible",
-                "+ View",
+                if width >= 400. {
+                    "+ Viewport"
+                } else {
+                    "+ View"
+                },
                 "Attach visible viewport",
                 AgentContextKind::Visible,
             ),
             (
                 "agent-attach-recent",
-                "+ 100L",
+                if width >= 400. {
+                    "+ 100 lines"
+                } else {
+                    "+ 100L"
+                },
                 "Attach recent 100 lines",
                 AgentContextKind::Recent,
             ),
@@ -2138,6 +2309,30 @@ fn icon_button(id: &'static str, icon: IconName, label: &'static str) -> Button 
         .size(px(24.))
         .rounded(px(6.))
         .flex_shrink_0()
+}
+
+fn transport_diagnostic_text(id: u64, summary: Option<DisconnectSummary>) -> String {
+    let ids = format!(
+        "Transport ID · {id}\nInstance ID · {}",
+        diagnostics::instance_id()
+    );
+    match summary {
+        Some(summary) => format!("{ids}\n{summary}"),
+        None => ids,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn transport_diagnostic_text_includes_both_log_correlation_ids() {
+    let text = transport_diagnostic_text(19, None);
+    assert_eq!(
+        text,
+        format!(
+            "Transport ID · 19\nInstance ID · {}",
+            diagnostics::instance_id()
+        )
+    );
 }
 
 fn timeline_copy_button(

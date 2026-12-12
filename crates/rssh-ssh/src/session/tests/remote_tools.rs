@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 
 use russh_sftp::protocol::{
-    Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, SftpHandle, SftpString, Status,
-    StatusCode,
+    Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Packet, SftpHandle, SftpString,
+    Status, StatusCode, Version,
 };
+use tokio::io::AsyncRead;
 
 use super::*;
 
@@ -14,8 +15,16 @@ pub(super) const MODIFIED_AT: u32 = 1_700_000_000;
 pub(super) enum SftpBehavior {
     Enabled,
     EnabledWithControl(Sender<server::Handle>),
+    FinalFrame(FinalSftpFrame),
     Reject,
     FloodDuringHandshake,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum FinalSftpFrame {
+    Complete,
+    Fragmented,
+    Truncated,
 }
 
 pub(super) fn exec_request(
@@ -32,6 +41,15 @@ pub(super) fn exec_request(
 
     session.channel_success(channel)?;
     match command {
+        b"echo private-command" => {
+            session.data(
+                channel,
+                Bytes::from_static(
+                    b"exec request failed, try username/server/account as login name.",
+                ),
+            )?;
+            session.exit_status_request(channel, 105)?;
+        }
         b"limits" => {
             session.data(channel, Bytes::from_static(b"abc"))?;
             session.extended_data(channel, 1, Bytes::from_static(b"xy"))?;
@@ -96,6 +114,10 @@ pub(super) async fn subsystem_request(
             }
             russh_sftp::server::run(channel.into_stream(), TestFs::new(probe)).await;
         }
+        Some(SftpBehavior::FinalFrame(frame)) => {
+            session.channel_success(id)?;
+            tokio::spawn(final_sftp_frame(channel, session.handle(), *frame));
+        }
         Some(SftpBehavior::FloodDuringHandshake) => {
             session.channel_success(id)?;
             // An invalid SFTP packet length followed by enough SSH packets to
@@ -107,6 +129,65 @@ pub(super) async fn subsystem_request(
         Some(SftpBehavior::Reject) | None => session.channel_failure(id)?,
     }
     Ok(())
+}
+
+async fn read_sftp_packet(stream: &mut (impl AsyncRead + Unpin)) -> Option<Packet> {
+    let length = match stream.read_u32().await {
+        Ok(length) => length,
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return None,
+        Err(error) => panic!("SFTP length read failed: {error}"),
+    };
+    let mut packet = vec![0; length as usize];
+    stream.read_exact(&mut packet).await.unwrap();
+    Some(Packet::try_from(&mut Bytes::from(packet)).unwrap())
+}
+
+async fn final_sftp_frame(
+    mut channel: Channel<server::Msg>,
+    remote: server::Handle,
+    frame: FinalSftpFrame,
+) {
+    let id = channel.id();
+    // ChannelStream sends CLOSE on drop. Use a reader so this fixture ends
+    // its write stream with EOF and lets the client initiate CLOSE.
+    let mut reader = channel.make_reader();
+    assert!(matches!(
+        read_sftp_packet(&mut reader).await,
+        Some(Packet::Init(_))
+    ));
+    let version = Bytes::try_from(Packet::Version(Version::default())).unwrap();
+    remote.data(id, version).await.unwrap();
+    while let Some(packet) = read_sftp_packet(&mut reader).await {
+        let Packet::Lstat(request) = packet else {
+            panic!("expected SFTP LSTAT");
+        };
+        let response = Attrs {
+            id: request.id,
+            attrs: Entry::Dir.attrs(),
+        };
+        let mut packet = Bytes::try_from(Packet::Attrs(response)).unwrap();
+        match request.path.as_str() {
+            "/existing" => remote.data(id, packet).await.unwrap(),
+            "/final" => {
+                // Send every fragment and EOF through the same SSH message
+                // queue. The first fragment splits the SFTP length header.
+                match frame {
+                    FinalSftpFrame::Complete => remote.data(id, packet).await.unwrap(),
+                    FinalSftpFrame::Fragmented => {
+                        remote.data(id, packet.split_to(2)).await.unwrap();
+                        remote.data(id, packet).await.unwrap();
+                    }
+                    FinalSftpFrame::Truncated => {
+                        let incomplete = packet.slice(..packet.len() - 1);
+                        remote.data(id, incomplete).await.unwrap();
+                    }
+                }
+                remote.eof(id).await.unwrap();
+                return;
+            }
+            path => panic!("unexpected SFTP path: {path:?}"),
+        }
+    }
 }
 
 enum Entry {

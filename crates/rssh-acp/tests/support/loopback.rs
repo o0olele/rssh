@@ -20,6 +20,8 @@ use tokio::time::{sleep, timeout};
 
 pub const WAIT: Duration = Duration::from_secs(10);
 pub const NOTES: &str = "first\n你好\nlast\n";
+pub const GATEWAY_ERROR: &str = "exec request failed, try username/server/account as login name.";
+pub const GATEWAY_STDERR: &str = "EXEC REQUEST FAILED: check the LOGIN NAME";
 
 pub struct Loopback {
     pub port: u16,
@@ -263,10 +265,30 @@ impl server::Handler for SshServer {
             .lock()
             .unwrap()
             .push((channel, command.into()));
+        if command.contains("hold_exec_reply") {
+            return Ok(());
+        }
         session.channel_success(channel)?;
         if command.contains("hold_") {
             session.data(channel, b"running".to_vec())?;
             return Ok(());
+        }
+        let reply = match command {
+            "echo hello" => Some((105, GATEWAY_ERROR, "")),
+            "other_error" => Some((105, "some other error", "")),
+            "gateway_stderr" => Some((1, "", GATEWAY_STDERR)),
+            "print_message" => Some((0, GATEWAY_ERROR, "")),
+            _ => None,
+        };
+        if let Some((status, stdout, stderr)) = reply {
+            if !stdout.is_empty() {
+                session.data(channel, stdout.as_bytes().to_vec())?;
+            }
+            if !stderr.is_empty() {
+                session.extended_data(channel, 1, stderr.as_bytes().to_vec())?;
+            }
+            session.exit_status_request(channel, status)?;
+            return session.eof(channel);
         }
         if command.contains("utf8") {
             let text = "你好".as_bytes();

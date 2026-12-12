@@ -4,6 +4,8 @@ use tokio::time::{sleep, timeout};
 use super::super::transport::TransportOptions;
 use super::*;
 
+mod diagnostic_tests;
+mod late_open_tests;
 mod remote_tools_tests;
 mod transport_stability_tests;
 
